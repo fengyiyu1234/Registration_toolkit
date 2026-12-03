@@ -37,12 +37,26 @@ common:
 
   # 【可选】把某几个画笔 label 标成"样本上存在、但图谱里没有对应物的组织"
   # （比如半脑样本局部越过中线多出的对侧薄片）。GUI 里也可以直接在 ontology
-  # 树顶部选 "damage / no atlas counterpart" 分配给 label，效果一样。
+  # 树顶部选 "exclude / no atlas counterpart" 分配给 label，效果一样。
   # 导出时这些 label 不进 region_ids/guide pair，而是写进 sidecar 的
   # damage_labels 键；Registration_ants 会自动读它并从配准 metric 里
   # 挖掉这些体素（等同 mask.guide_regions.damage_labels）。
   # 同一个 label 不能既是 damage 又配了 region_labels/region_ids。
+  # （键名仍叫 damage_labels 是为了兼容旧文件；它的含义是"排除"。）
   damage_labels:
+
+  # 【可选，仅 guide 模式】与上面相反：把某几个画笔 label 标成"图谱里有、样本上
+  # 缺掉的组织"（比如皮层被撕掉一块留下的缺口）。在缺口上大致画出原本组织的范围。
+  # GUI 里在 ontology 树顶部选 "fill / missing tissue" 分配给 label 效果一样；
+  # labels 模式不用这个键：缺损画在单独的 "missing tissue (one label per defect)" 层上，
+  # 分区面板里点 "Missing tissue: start a NEW defect" 每次开一个新编号（1、2、3…），
+  # 每个缺损只在自己的起止平面之间插值，互不连通；导出时合并成 guide 里的 label 255，
+  # 手画平面另存为 <dense_output_path 去扩展名>_fill_keyframes.npz，下次接着画会读回来。
+  # 导出写进 sidecar 的 fill_labels 键；Registration_ants 配准前会：
+  #   1) 把缺口里偏暗的体素用周围组织的强度填上（只改配准用的图，不动原始数据）；
+  #   2) 把缺口并入紧邻它的 guide 区域的样本侧轮廓。
+  # 于是图谱上本属于这块的组织会被配进缺口，而不是把旁边的组织拉过来填。
+  fill_labels:
 
 # =====================================================================================
 # guide —— 只有 mode: guide 读

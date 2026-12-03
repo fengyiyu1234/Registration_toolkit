@@ -74,13 +74,19 @@ blob rather than something that needs a meaningful value on every plane.
     labels sit at ontology depths 2-12 and a depth-3 node owns no voxels
     under its own id. The export records the ontology IDS (see
     write_guide_sidecars for why ids rather than names). The tree's top
-    entry, "damage / no atlas counterpart" (DAMAGE_ID), is the one
-    pseudo-region: assign it to a label painted over sample tissue the
-    atlas cannot match (e.g. contralateral tissue past the midline on a
-    hemisphere sample) and the export records that label under the
-    sidecar's damage_labels key -- the pipeline excludes those voxels
-    from the registration metric (mask.guide_regions.damage_labels)
-    instead of building a guide pair.
+    two entries are pseudo-regions, opposites of each other:
+      "exclude / no atlas counterpart" (DAMAGE_ID): assign it to a label
+        painted over sample tissue the atlas cannot match (e.g.
+        contralateral tissue past the midline on a hemisphere sample) and
+        the export records that label under the sidecar's damage_labels
+        key -- the pipeline excludes those voxels from the registration
+        metric (mask.guide_regions.damage_labels) instead of building a
+        guide pair. (Called "damage" in the file keys, for compatibility.)
+      "fill / missing tissue" (FILL_ID): assign it to a label painted over
+        a HOLE, where tissue the atlas has was lost from the sample; the
+        export records it under fill_labels and the pipeline fills it in
+        before registering -- see FILL_ID. mode: labels has the same thing
+        as a reserved brush label (FILL_LABEL) behind a button.
 
     This panel only picks and assigns -- it draws nothing. To actually SEE
     the atlas (three synced ortho panes, a region highlighted among its
@@ -356,6 +362,10 @@ def _load_local_config(cli_path=None):
         damage_labels=_normalize_damage_labels(
             cfg.get("damage_labels") or [],
             cfg.get("region_labels") or {}, cfg.get("region_ids") or {}),
+        fill_labels=_normalize_damage_labels(
+            cfg.get("fill_labels") or [],
+            cfg.get("region_labels") or {}, cfg.get("region_ids") or {},
+            key="fill_labels", other=cfg.get("damage_labels") or []),
         atlas=atlas_reference.atlas_reference_config(cfg),
         # mode: labels only -- see the "painting on a registration result"
         # section of the module docstring.
@@ -453,22 +463,31 @@ def _normalize_region_ids(raw):
     return _normalize_label_map(raw, "region_ids", int, "ontology structure id (integer)")
 
 
-def _normalize_damage_labels(raw, region_labels, region_ids):
-    """Sorted brush labels marking tissue with NO atlas counterpart (see
-    DAMAGE_ID). Refuses a label that also has region_labels/region_ids -- the
+def _normalize_damage_labels(raw, region_labels, region_ids, key="damage_labels", other=()):
+    """Sorted brush labels of one pseudo-region: damage_labels (tissue with NO
+    atlas counterpart, see DAMAGE_ID) or fill_labels (missing tissue, see
+    FILL_ID). Refuses a label that also has region_labels/region_ids -- the
     same contradiction mask.guide_regions.damage_labels-vs-atlas_ids is
-    refused on the Registration_ants side."""
+    refused on the Registration_ants side -- or that is also in `other`, the
+    other pseudo-region's list."""
     try:
         labels = sorted({int(v) for v in raw})
     except (TypeError, ValueError):
-        raise ValueError(f"damage_labels must be a list of brush labels (integers), got {raw!r}") from None
+        raise ValueError(f"{key} must be a list of brush labels (integers), got {raw!r}") from None
     if any(label < 1 for label in labels):
-        raise ValueError("damage_labels must be >= 1 (0 is background)")
+        raise ValueError(f"{key} must be >= 1 (0 is background)")
     conflict = set(labels) & {int(k) for k in list(region_labels) + list(region_ids)}
     if conflict:
         raise ValueError(
-            f"label(s) {sorted(conflict)} are in damage_labels AND region_labels/region_ids -- "
-            "a label cannot both mark tissue with no atlas counterpart and be paired with a region.")
+            f"label(s) {sorted(conflict)} are in {key} AND region_labels/region_ids -- "
+            "a pseudo-region label cannot also be paired with an atlas region.")
+    try:
+        both = set(labels) & {int(v) for v in other}
+    except (TypeError, ValueError):
+        both = set()             # `other` is validated under its own key
+    if both:
+        raise ValueError(f"label(s) {sorted(both)} are in both damage_labels and fill_labels -- "
+                         "excluding tissue and filling a hole are opposite things.")
     return labels
 
 
@@ -640,7 +659,8 @@ def assignment_rows(assignment, structures):
     exactly when it was assigned regions and they were all removed again;
     see empty_assignment_labels.
     """
-    return [(label, [(sid, DAMAGE_NAME if sid == DAMAGE_ID else structures[sid]["name"])
+    return [(label, [(sid, PSEUDO_REGION_NAMES[sid] if sid in PSEUDO_REGION_NAMES
+                      else structures[sid]["name"])
                      for sid in assignment[label]])
             for label in sorted(assignment)]
 
@@ -674,7 +694,7 @@ def display_scale_from_voxel_size(voxel_size_um):
 
 def guide_regions_yaml_snippet(region_ids, region_names, output_path, voxel_size_um=None,
                                atlas_exclude_ids=None, voxel_size_note=None,
-                               damage_labels=None):
+                               damage_labels=None, fill_labels=None):
     """A ready-to-paste mask.guide_regions block for the pipeline config.
 
     Emitted on export because the ids are the whole point of picking regions
@@ -702,6 +722,8 @@ def guide_regions_yaml_snippet(region_ids, region_names, output_path, voxel_size
         lines.append(f"      {label}: {list(region_ids[label])}" + (f"   # {names}" if names else ""))
     if damage_labels:
         lines.append(f"    damage_labels: {sorted(damage_labels)}   # {DAMAGE_NAME} -> moving_mask hole")
+    if fill_labels:
+        lines.append(f"    fill_labels: {sorted(fill_labels)}   # {FILL_NAME} -> filled before registration")
     if atlas_exclude_ids:
         # Only `mode: labels` emits this, because only a nested partition can
         # produce it -- see label_partition.Partition.atlas_exclude_ids for
@@ -1010,6 +1032,115 @@ def _display_controls(layers):
     return section
 
 
+def _edited_planes_controls(viewer, paint_layer, scan, check):
+    """The Edited planes section: only the planes you changed, to jump between.
+
+    A stack has hundreds of planes and a session touches a handful; scrolling
+    to find them again is the thing this removes. The list shows every edited
+    plane (click = go there), Prev/Next step through just those.
+
+    scan() -> iterable of edited plane indices (full pass; the Refresh button
+    and the first fill). check(z) -> bool for ONE plane. A full pass over a
+    raw-grid volume is slow, so the cheap path is used while painting: the
+    plane you just scrolled AWAY from is the only one a brush stroke could
+    have changed, so that single plane is re-checked on every plane change.
+    Bulk operations (relabel, polygon erase across planes, undo) can touch
+    other planes -- press Refresh after those.
+
+    What "edited" means is the caller's: guide mode = anything painted on the
+    plane; labels mode = differs from the registration baseline.
+    """
+    edited = set(int(z) for z in scan())
+    state = {"last": int(viewer.dims.current_step[0])}
+
+    summary = QLabel("")
+    plane_list = QListWidget()
+    plane_list.setMaximumHeight(130)
+    updating = {"on": False}
+
+    def current_z():
+        return int(viewer.dims.current_step[0])
+
+    def refill():
+        updating["on"] = True
+        plane_list.clear()
+        for z in sorted(edited):
+            plane_list.addItem(QListWidgetItem(f"plane {z}"))
+        summary.setText(f"{len(edited)} edited plane(s)" if edited else "No planes edited yet.")
+        sync_selection()
+        updating["on"] = False
+
+    def sync_selection():
+        z = current_z()
+        was = updating["on"]
+        updating["on"] = True
+        plane_list.clearSelection()
+        if z in edited:
+            row = sorted(edited).index(z)
+            plane_list.setCurrentRow(row)
+        updating["on"] = was
+
+    def goto(z):
+        viewer.dims.set_current_step(0, int(z))
+
+    def step(direction):
+        z = current_z()
+        pool = sorted(edited)
+        target = [p for p in pool if (p > z if direction > 0 else p < z)]
+        if not target:
+            return
+        goto(target[0] if direction > 0 else target[-1])
+
+    def on_row(row):
+        if updating["on"] or row < 0:
+            return
+        goto(sorted(edited)[row])
+
+    def on_plane_changed(*_):
+        left = state["last"]
+        state["last"] = current_z()
+        if 0 <= left < paint_layer.data.shape[0]:
+            if check(left):
+                edited.add(left)
+            else:
+                edited.discard(left)
+        # The plane being arrived on may itself be newly edited (painted, then
+        # undone elsewhere); cheap to keep the list selection honest.
+        refill()
+
+    def refresh():
+        edited.clear()
+        edited.update(int(z) for z in scan())
+        refill()
+
+    plane_list.currentRowChanged.connect(on_row)
+    viewer.dims.events.current_step.connect(on_plane_changed)
+
+    prev_btn = QPushButton("< Prev edited")
+    prev_btn.clicked.connect(lambda: step(-1))
+    next_btn = QPushButton("Next edited >")
+    next_btn.clicked.connect(lambda: step(+1))
+    refresh_btn = QPushButton("Refresh list")
+    refresh_btn.clicked.connect(refresh)
+
+    section = QWidget()
+    layout = QVBoxLayout(section)
+    layout.setContentsMargins(0, 0, 0, 0)
+    layout.addWidget(summary)
+    layout.addWidget(plane_list)
+    row = QHBoxLayout()
+    row.addWidget(prev_btn)
+    row.addWidget(next_btn)
+    layout.addLayout(row)
+    layout.addWidget(refresh_btn)
+    layout.addWidget(QLabel(
+        "The list updates when you leave a plane. After bulk edits (relabel,\n"
+        "undo, erasing on other planes) press Refresh list."))
+    refill()
+    section.refresh = refresh
+    return section
+
+
 def _erase_controls(viewer, paint_layer):
     """The Erase section: lasso a polygon and everything inside it, on the
     plane you are looking at, is erased.
@@ -1098,8 +1229,35 @@ MAX_LABEL = 255           # the exported volume is uint8, as is the paint layer
 # pipeline turns into a moving_mask hole (mask.guide_regions.damage_labels)
 # instead of a guide pair. Negative so it can never collide with an ontology
 # structure id.
+#
+# Shown as "exclude": what it does is take the voxels OUT of the metric, and
+# "damage" read as if it were meant for torn or missing tissue -- which is the
+# opposite case, handled by FILL below. The sidecar/config key stays
+# `damage_labels` so every mask and pipeline config already written still
+# reads the same.
 DAMAGE_ID = -1
-DAMAGE_NAME = "damage / no atlas counterpart"
+DAMAGE_NAME = "exclude / no atlas counterpart"
+
+# The opposite pseudo-region: tissue the ATLAS has but the sample lost (a
+# chunk of cortex torn out). Painted over the hole, roughly where the missing
+# tissue used to be. Exported under the sidecar's `fill_labels` key; the
+# pipeline then (a) fills those voxels of the registration image with
+# tissue-like intensity extended in from the surrounding tissue, so the atlas
+# structure that belongs there is pulled INTO the hole instead of its
+# neighbours being stretched across it, and (b) adds them to the sample side
+# of whichever adjacent guide region they border, so that guide's outline is
+# the region's full original shape, matching its atlas side. The raw stack
+# itself is never touched. Only voxels that are actually dark are filled, so
+# a brush that strays onto real tissue does no harm.
+FILL_ID = -2
+FILL_NAME = "fill / missing tissue"
+
+PSEUDO_REGION_NAMES = {DAMAGE_ID: DAMAGE_NAME, FILL_ID: FILL_NAME}
+
+# mode: labels has no free brush numbers to assign a pseudo-region to -- every
+# label is a partition group -- so it reserves one. 255 is the last uint8
+# label; a partition only reaches it after splitting out 254 groups.
+FILL_LABEL = MAX_LABEL
 
 VOXEL_SIZE_UM_NOTE = (
     "Voxel size is NOT in this file's header, by design. The source image (a raw "
@@ -2282,7 +2440,7 @@ def _output_stem(output_path):
 
 def write_guide_sidecars(output_path, image_path, result, region_labels, total_z,
                          spacing_xyz=None, region_ids=None, atlas_info=None,
-                         damage_labels=None):
+                         damage_labels=None, fill_labels=None):
     """Write the two sidecars next to the exported outline, and return their paths.
 
     <stem>.regions.json is the one that matters for this tool: it is the
@@ -2326,6 +2484,10 @@ def write_guide_sidecars(output_path, image_path, result, region_labels, total_z
         # ontology id, and the pipeline reads this key as a fallback for
         # mask.guide_regions.damage_labels (a moving_mask hole).
         "damage_labels": sorted(int(v) for v in (damage_labels or [])),
+        # Labels painted over MISSING tissue (FILL_NAME in the GUI): the
+        # pipeline fills them in on the registration image and folds them
+        # into the adjacent guide region's sample side. No ontology id either.
+        "fill_labels": sorted(int(v) for v in (fill_labels or [])),
         "annotated_slices": {str(lab): planes
                              for lab, planes in sorted(result.slices_by_label.items())},
         "image_path": str(image_path),
@@ -2466,6 +2628,7 @@ def load_guide_resume(existing_path, expected_shape):
         region_ids=_normalize_region_ids(meta.get("region_ids") or {}),
         region_labels=_normalize_region_labels(meta.get("regions") or {}),
         damage_labels=sorted(int(v) for v in meta.get("damage_labels") or []),
+        fill_labels=sorted(int(v) for v in meta.get("fill_labels") or []),
         sidecar=sidecar,
     )
 
@@ -2503,7 +2666,7 @@ def _region_legend(region_labels):
     return f"Brush label -> brain region:\n{lines}\n"
 
 
-def _seed_assignment(region_labels, region_ids, structures, damage_labels=()):
+def _seed_assignment(region_labels, region_ids, structures, damage_labels=(), fill_labels=()):
     """Pre-fill the GUI assignment from the config.
 
     region_ids is taken as-is. Names from region_labels are resolved to ids
@@ -2518,13 +2681,19 @@ def _seed_assignment(region_labels, region_ids, structures, damage_labels=()):
     (mirrors the pipeline's damage_labels-vs-atlas_ids refusal) and raises.
     """
     damage_labels = {int(v) for v in damage_labels}
-    conflict = damage_labels & {lab for lab in set(region_labels) | set(region_ids)
-                                if region_ids.get(lab) or region_labels.get(lab)}
-    if conflict:
-        raise ValueError(
-            f"label(s) {sorted(conflict)} are listed under damage_labels AND have "
-            "region_ids/region_labels entries -- a label cannot both mark tissue with no "
-            "atlas counterpart and be paired with an atlas region.")
+    fill_labels = {int(v) for v in fill_labels}
+    regioned = {lab for lab in set(region_labels) | set(region_ids)
+                if region_ids.get(lab) or region_labels.get(lab)}
+    for key, labels in (("damage_labels", damage_labels), ("fill_labels", fill_labels)):
+        conflict = labels & regioned
+        if conflict:
+            raise ValueError(
+                f"label(s) {sorted(conflict)} are listed under {key} AND have "
+                "region_ids/region_labels entries -- a pseudo-region label cannot also be "
+                "paired with an atlas region.")
+    if damage_labels & fill_labels:
+        raise ValueError(f"label(s) {sorted(damage_labels & fill_labels)} are listed under both "
+                         "damage_labels and fill_labels.")
 
     by_name = {}
     for sid, info in structures.items():
@@ -2543,6 +2712,8 @@ def _seed_assignment(region_labels, region_ids, structures, damage_labels=()):
             assignment[label] = ids
     for label in sorted(damage_labels):
         assignment[label] = [DAMAGE_ID]
+    for label in sorted(fill_labels):
+        assignment[label] = [FILL_ID]
     return assignment, unresolved
 
 
@@ -2614,6 +2785,15 @@ def _add_ontology_picker(viewer, atlas, paint_layer, assignment):
     damage_item.setToolTip(0, "Sample tissue the atlas cannot match (e.g. contralateral tissue "
                               "past the midline). Excluded from the registration metric via "
                               "mask.guide_regions.damage_labels instead of being guided.")
+    # Its opposite, directly under it: tissue the atlas HAS and the sample
+    # lost. Exported as fill_labels -- see FILL_ID.
+    fill_item = QTreeWidgetItem([f"— {FILL_NAME} —", "", str(FILL_ID)])
+    fill_item.setData(0, Qt.UserRole, FILL_ID)
+    fill_item.setToolTip(0, "A hole where tissue is missing (e.g. a chunk of cortex torn out). "
+                            "Paint roughly where the tissue used to be; before registration the "
+                            "dark voxels there are filled in from the surrounding tissue, so the "
+                            "atlas region that belongs there lands in the hole.")
+    tree.insertTopLevelItem(0, fill_item)
     tree.insertTopLevelItem(0, damage_item)
 
     label_spin = QSpinBox()
@@ -2661,6 +2841,11 @@ def _add_ontology_picker(viewer, atlas, paint_layer, assignment):
                 f"{DAMAGE_NAME}: for sample tissue the atlas cannot match. Exports as "
                 "damage_labels (excluded from the metric), not as a guide region.")
             return
+        if sid == FILL_ID:
+            picker_status.setText(
+                f"{FILL_NAME}: paint over a hole where tissue is missing. Exports as "
+                "fill_labels; the hole is filled in before registration.")
+            return
         info = atlas.structures[sid]
         voxels = atlas.node_voxels.get(sid, 0)
         if voxels:
@@ -2677,19 +2862,22 @@ def _add_ontology_picker(viewer, atlas, paint_layer, assignment):
             picker_status.setText("Select a region in the tree first.")
             return
         label = label_spin.value()
-        # A label is either damage or guided, never both -- the same refusal
-        # the pipeline config makes for damage_labels vs atlas_ids.
-        if sid == DAMAGE_ID and any(s != DAMAGE_ID for s in assignment.get(label, [])):
+        # A pseudo-region (exclude / fill) owns its label outright -- never
+        # alongside an atlas region or the other pseudo-region. The same
+        # refusal the pipeline config makes for damage_labels vs atlas_ids.
+        current = assignment.get(label, [])
+        if sid in PSEUDO_REGION_NAMES and any(s != sid for s in current):
             picker_status.setText(
-                f"label {label} already carries atlas region(s) -- remove them first; a label "
-                f"cannot be both a guide region and {DAMAGE_NAME}.")
+                f"label {label} already carries other region(s) -- remove them first; "
+                f"{PSEUDO_REGION_NAMES[sid]} needs a label of its own.")
             return
-        if sid != DAMAGE_ID and DAMAGE_ID in assignment.get(label, []):
+        held = next((s for s in current if s in PSEUDO_REGION_NAMES), None)
+        if sid not in PSEUDO_REGION_NAMES and held is not None:
             picker_status.setText(
-                f"label {label} is marked {DAMAGE_NAME} -- remove that first; a label "
-                f"cannot be both a guide region and damage.")
+                f"label {label} is marked {PSEUDO_REGION_NAMES[held]} -- remove that first; "
+                f"a label cannot be both that and a guide region.")
             return
-        if sid != DAMAGE_ID and not atlas.node_voxels.get(sid):
+        if sid not in PSEUDO_REGION_NAMES and not atlas.node_voxels.get(sid):
             picker_status.setText(
                 f"{atlas.structures[sid]['name']} has no voxels in this annotation -- "
                 f"refusing to assign it.")
@@ -2898,8 +3086,10 @@ def _run_guide(args):
         seed_labels = resume.region_labels if resume is not None else args.region_labels
         seed_ids = resume.region_ids if resume is not None else args.region_ids
         seed_damage = resume.damage_labels if resume is not None else args.damage_labels
+        seed_fill = resume.fill_labels if resume is not None else args.fill_labels
         assignment, unresolved = _seed_assignment(seed_labels, seed_ids, atlas.structures,
-                                                  damage_labels=seed_damage)
+                                                  damage_labels=seed_damage,
+                                                  fill_labels=seed_fill)
         for label, name, n in unresolved:
             print(f"WARNING: region_labels label {label}: {name!r} matches "
                   f"{'several' if n else 'no'} structures in the ontology ({n}), so it was not "
@@ -2942,8 +3132,9 @@ def _run_guide(args):
         # fallback for the no-atlas case.
         if atlas is not None:
             damage_labels = sorted(lab for lab, ids in assignment.items() if DAMAGE_ID in ids)
+            fill_labels = sorted(lab for lab, ids in assignment.items() if FILL_ID in ids)
             region_ids = {lab: list(ids) for lab, ids in assignment.items()
-                          if ids and DAMAGE_ID not in ids}
+                          if ids and not set(ids) & set(PSEUDO_REGION_NAMES)}
             region_labels = {lab: [atlas.structures[sid]["name"] for sid in ids]
                              for lab, ids in region_ids.items()}
             atlas_info = {
@@ -2955,6 +3146,7 @@ def _run_guide(args):
         else:
             region_ids, region_labels, atlas_info = dict(args.region_ids), args.region_labels, None
             damage_labels = list(args.damage_labels)
+            fill_labels = list(args.fill_labels)
 
         out_sitk = sitk.GetImageFromArray(result.volume)
         out_sitk.CopyInformation(base_sitk)      # keeps the source's (1,1,1) -- see module docstring
@@ -2962,13 +3154,15 @@ def _run_guide(args):
         regions_path, slices_path = write_guide_sidecars(
             args.output_path, args.image_path, result, region_labels,
             arr.shape[0], spacing_xyz=base_sitk.GetSpacing(),
-            region_ids=region_ids, atlas_info=atlas_info, damage_labels=damage_labels)
+            region_ids=region_ids, atlas_info=atlas_info, damage_labels=damage_labels,
+            fill_labels=fill_labels)
 
-        # Damage labels are folded into the naming only for the printout and
-        # the warnings -- never into region_labels itself, which feeds the
+        # Pseudo-region labels are folded into the naming only for the printout
+        # and the warnings -- never into region_labels itself, which feeds the
         # sidecar's `regions` key and would round-trip DAMAGE_NAME into a
         # (bogus) ontology-name lookup on resume.
-        display_labels = dict(region_labels, **{lab: [DAMAGE_NAME] for lab in damage_labels})
+        display_labels = dict(region_labels, **{lab: [DAMAGE_NAME] for lab in damage_labels},
+                              **{lab: [FILL_NAME] for lab in fill_labels})
         # The reposition plan rides along with the guide rather than being
         # exported separately: apply_reposition.py moves the guide outline with
         # the stack, so the two have to describe the same painting session.
@@ -2981,11 +3175,12 @@ def _run_guide(args):
                 f"{len(result.slices_by_label[label])} painted planes "
                 f"{result.slices_by_label[label]} -> {result.voxels_by_label[label]} voxels")
         lines += [f"WARNING: {w}" for w in guide_export_warnings(result, display_labels)]
-        if region_ids or damage_labels:
+        if region_ids or damage_labels or fill_labels:
             lines += ["", "Paste this into the pipeline config:", "",
                       guide_regions_yaml_snippet(
                           region_ids, region_labels, args.output_path,
-                          voxel_size_um=args.voxel_size_um, damage_labels=damage_labels)]
+                          voxel_size_um=args.voxel_size_um, damage_labels=damage_labels,
+                          fill_labels=fill_labels)]
 
         print("\n".join(lines))
 
@@ -3016,6 +3211,10 @@ def _run_guide(args):
         ("Relabel", _relabel_controls(viewer, paint_layer,
                                       on_change=_assignment_follows_relabel)),
         ("Erase", _erase_controls(viewer, paint_layer)),
+        ("Edited planes", _edited_planes_controls(
+            viewer, paint_layer,
+            scan=lambda: np.flatnonzero(np.any(paint_layer.data != 0, axis=(1, 2))),
+            check=lambda z: bool(np.any(paint_layer.data[z] != 0)))),
         ("Reposition", reposition_section),
         ("Display", _display_controls([paint_layer, reposition_state.fragments_layer])),
     ], name="Export & tools",
@@ -3171,6 +3370,142 @@ def labels_export(paint, baseline, interpolate=None):
     )
 
 
+# -------------------------------------------------------------------------------------
+# Missing tissue in mode: labels -- a layer of its own, one label per defect
+# -------------------------------------------------------------------------------------
+# Missing tissue used to be painted with the reserved label 255 straight into the
+# regions layer. That is wrong twice over for a sample with several holes:
+#   * the regions layer interpolates between CONSECUTIVE keyframes of the whole
+#     plane set, so a hole painted on z 100-130 and another on z 200-240 get
+#     blended across z 131-199 (and any region correction painted in between
+#     cuts a hole's span short, since that plane has no 255 on it);
+#   * all holes share one label, so nothing says which outline is which.
+# So holes live on their own layer, numbered 1, 2, 3 ... (0 is napari's "empty"),
+# and each is interpolated on ITS OWN keyframes, inside its own [first, last]
+# plane span -- interpolate_labels_separately's rule, for the same reason. On
+# export they are unioned into the guide as FILL_LABEL, which is all the
+# pipeline reads (its fill handling is a union of fill labels anyway).
+FILL_LAYER_NAME = "missing tissue (one label per defect)"
+
+
+def _fill_keyframes_path(dense_path):
+    """Where a dense file's hand-drawn missing-tissue planes are kept."""
+    return _output_stem(dense_path).with_name(_output_stem(dense_path).name + "_fill_keyframes.npz")
+
+
+def fill_planes(fill_data):
+    """Planes of the fill layer that carry any defect, ascending."""
+    return [int(z) for z in np.flatnonzero(np.asarray(fill_data).any(axis=(1, 2)))]
+
+
+def interpolate_fill_defects(fill_data, interpolate=None, margin=2):
+    """Each defect interpolated on its own keyframes, inside its own bounding
+    box. Returns SimpleNamespace(pieces, slices_by_defect, voxels_by_defect,
+    n_contested) where pieces is [(defect, (zslice, yslice, xslice), bool
+    crop)], ready to be OR-ed into a full-size volume (paste_fill).
+
+    Cropping is exact, not an approximation: a linear blend of two signed
+    distance fields is <= 0 only where one of them is, i.e. inside the union
+    of the two keyframe shapes, and with a background ring of `margin` >= 1
+    around the box every distance that decides it is measured inside the box.
+    It is what keeps this cheap on the raw grid: a hole is a few hundred
+    pixels across, the plane is millions.
+    """
+    if interpolate is None:
+        interpolate = _interpolate_sparse_mask()
+    fill_data = np.asarray(fill_data)
+    keyframes = {}
+    for z in fill_planes(fill_data):
+        plane = fill_data[z]
+        for defect in np.unique(plane):
+            if defect:
+                keyframes.setdefault(int(defect), {})[z] = plane == defect
+
+    pieces, voxels = [], {}
+    claimed = {}
+    n_contested = 0
+    for defect in sorted(keyframes):
+        planes = keyframes[defect]
+        zs = sorted(planes)
+        ys, xs = np.nonzero(np.logical_or.reduce([planes[z] for z in zs]))
+        box = (slice(zs[0], zs[-1] + 1),
+               slice(max(int(ys.min()) - margin, 0), min(int(ys.max()) + margin + 1, fill_data.shape[1])),
+               slice(max(int(xs.min()) - margin, 0), min(int(xs.max()) + margin + 1, fill_data.shape[2])))
+        crop_kf = {z - zs[0]: planes[z][box[1], box[2]] for z in zs}
+        shape = (zs[-1] - zs[0] + 1, box[1].stop - box[1].start, box[2].stop - box[2].start)
+        crop = np.asarray(interpolate(crop_kf, shape), dtype=bool)
+        pieces.append((defect, box, crop))
+        voxels[defect] = int(crop.sum())
+        # Overlap between two defects is harmless (both become FILL_LABEL)
+        # but worth knowing: it usually means one defect number was reused
+        # for two holes or two numbers for one hole.
+        for other, (obox, ocrop) in claimed.items():
+            inter = tuple(slice(max(a.start, b.start), min(a.stop, b.stop)) for a, b in zip(box, obox))
+            if all(s.start < s.stop for s in inter):
+                mine = crop[tuple(slice(s.start - b.start, s.stop - b.start) for s, b in zip(inter, box))]
+                theirs = ocrop[tuple(slice(s.start - b.start, s.stop - b.start) for s, b in zip(inter, obox))]
+                n_contested += int(np.count_nonzero(mine & theirs))
+        claimed[defect] = (box, crop)
+    return SimpleNamespace(
+        pieces=pieces,
+        slices_by_defect={d: sorted(kf) for d, kf in sorted(keyframes.items())},
+        voxels_by_defect=voxels,
+        n_contested=n_contested,
+    )
+
+
+def paste_fill(volume, fill_result, value):
+    """Write `value` into `volume` wherever any defect reaches. In place."""
+    for _defect, box, crop in fill_result.pieces:
+        volume[box][crop] = value
+    return volume
+
+
+def fill_export_warnings(fill_result):
+    warnings = []
+    for defect, planes in fill_result.slices_by_defect.items():
+        if len(planes) < 2:
+            warnings.append(
+                f"missing-tissue defect {defect} is painted on only {planes} -- with one plane "
+                f"there is nothing to interpolate, so it exports as that single flat slice. Paint "
+                f"its first and last plane at least.")
+    if fill_result.n_contested:
+        warnings.append(
+            f"{fill_result.n_contested} voxels belong to more than one missing-tissue defect -- "
+            f"harmless for the fill (all defects export as label {FILL_LABEL}), but it usually "
+            f"means one number was reused for two holes or two numbers drawn on one.")
+    return warnings
+
+
+def save_fill_keyframes(path, fill_data):
+    """The hand-drawn defect planes only (never the interpolation), so a
+    resume restores exactly what was drawn -- same rule as the regions."""
+    planes = fill_planes(fill_data)
+    path = Path(path)
+    if not planes:
+        if path.exists():
+            path.unlink()        # every defect erased: a stale file would bring them back
+        return None
+    np.savez_compressed(path, z=np.array(planes, dtype=np.int64),
+                        planes=np.stack([np.asarray(fill_data[z], dtype=np.uint8) for z in planes]),
+                        shape=np.array(np.shape(fill_data), dtype=np.int64))
+    return path
+
+
+def load_fill_keyframes(path, expected_shape):
+    """{z: 2D uint8} from save_fill_keyframes, or {} if there is none."""
+    path = Path(path)
+    if not path.exists():
+        return {}
+    with np.load(path) as data:
+        saved = tuple(int(v) for v in data["shape"])
+        if saved != tuple(expected_shape):
+            print(f"WARNING: {path.name} was drawn on a {saved} stack, this one is "
+                  f"{tuple(expected_shape)} -- not restoring the missing-tissue defects.")
+            return {}
+        return {int(z): plane for z, plane in zip(data["z"], data["planes"])}
+
+
 def labels_export_warnings(result, partition, structures, own_voxels, total_z,
                            node_voxels=None, voxel_mm3=None,
                            min_mm3=label_partition.DEFAULT_MIN_MM3):
@@ -3215,7 +3550,8 @@ def _labels_sidecar_path(dense_path):
 
 
 def write_labels_sidecar(dense_output_path, guide_output_path, labels_path, result,
-                         partition, structures, total_z, grids=None):
+                         partition, structures, total_z, grids=None, fill_defects=None,
+                         fill_keyframes_path=None):
     """<atlas_output>.keyframes.json -- what makes the dense volume safely
     re-openable.
 
@@ -3247,6 +3583,10 @@ def write_labels_sidecar(dense_output_path, guide_output_path, labels_path, resu
         # baseline_labels_path points at one on the registration's -- a resume
         # has to regrid again and the two voxel sizes are in neither header.
         "grids": grids,
+        # Missing-tissue defects (their own layer, see FILL_LAYER_NAME):
+        # informational -- the resume reads the .npz next to the dense file.
+        "fill_defects": {str(d): planes for d, planes in sorted((fill_defects or {}).items())},
+        "fill_keyframes_path": str(fill_keyframes_path) if fill_keyframes_path else None,
     }, indent=2, ensure_ascii=False), encoding="utf-8")
     return path
 
@@ -3366,7 +3706,7 @@ def _seed_partition(args, structures, resume):
 
 def _add_partition_panel(viewer, paint_layer, partition, structures, node_voxels,
                          own_voxels, voxel_mm3, min_mm3, on_partition_changed,
-                         on_highlight=None):
+                         on_highlight=None, fill_layer=None):
     """The partition panel: the ontology tree on top, the brush labels below.
 
     Guide mode's tree ASSIGNS a region to a free brush number. This one
@@ -3425,6 +3765,13 @@ def _add_partition_panel(viewer, paint_layer, partition, structures, node_voxels
     drop_btn = QPushButton("Remove this label")
     isolate = QCheckBox("Show only the selected group")
     isolate.toggled.connect(lambda checked: setattr(paint_layer, "show_selected_label", checked))
+    # Not a partition group, so not in the listing: a hole where tissue is
+    # MISSING has no atlas region of its own to correct -- it is filled in
+    # before registration and folded into whichever guide region borders it
+    # (see FILL_ID). Reserved brush number, so nothing has to be assigned.
+    fill_btn = QPushButton("Missing tissue: start a NEW defect" if fill_layer is not None
+                           else f"Paint missing tissue (fill, label {FILL_LABEL})")
+    fill_btn.setObjectName("partition_fill")
 
     # The two halves drive each other, so each guards against re-entering the
     # other's signal handler -- otherwise selecting a group scrolls the tree,
@@ -3518,6 +3865,9 @@ def _add_partition_panel(viewer, paint_layer, partition, structures, node_voxels
         if label is None or sync["busy"]:
             return
         paint_layer.selected_label = label
+        # Back on the regions layer: the fill button moves the active layer
+        # to the defects, and the brush only paints into the active one.
+        viewer.layers.selection = {paint_layer}
         group = partition.groups.get(label)
         if group is None:
             return
@@ -3532,10 +3882,53 @@ def _add_partition_panel(viewer, paint_layer, partition, structures, node_voxels
         status.setText(f"Brush is now label {group.label} = {group.name} "
                        f"(~{mm3_of(group.ids):.1f} mm3)." + highlight_note(group.ids))
 
+    def paint_fill():
+        sync["busy"] = True
+        try:
+            listing.clearSelection()
+            listing.setCurrentRow(-1)
+        finally:
+            sync["busy"] = False
+        if fill_layer is not None:
+            planes = fill_planes(fill_layer.data)
+            used = sorted({int(v) for z in planes for v in np.unique(fill_layer.data[z]) if v})
+            defect = (max(used) + 1) if used else 1
+            if defect >= MAX_LABEL:
+                status.setText(f"Already {len(used)} defects up to {max(used)} -- no free number left.")
+                return
+            fill_layer.visible = True
+            fill_layer.selected_label = defect
+            fill_layer.mode = "paint"
+            viewer.layers.selection = {fill_layer}
+            status.setText(
+                f"Brush is now missing-tissue DEFECT {defect} on its own layer"
+                f"{' (existing: ' + ', '.join(map(str, used)) + ')' if used else ''}.\n"
+                f"Paint the hole roughly where the lost tissue was, on its FIRST and LAST plane "
+                f"and wherever its shape changes. Each defect interpolates only between its own "
+                f"planes, so separate holes never merge. To add planes to an existing defect, "
+                f"set the layer's label number back to it. Pick a brush label below to go back "
+                f"to correcting regions.")
+            return
+        paint_layer.selected_label = FILL_LABEL
+        viewer.layers.selection = {paint_layer}
+        status.setText(
+            f"Brush is now label {FILL_LABEL} = {FILL_NAME}. Paint over the hole roughly where "
+            f"the lost tissue used to be, on its first and last plane and wherever its shape "
+            f"changes. Only dark voxels get filled, so straying onto real tissue is harmless; "
+            f"the hole joins the sample side of the guide region next to it.")
+
     def split_out():
         sid = selected_id()
         if sid is None:
             refresh("Pick a region in the tree above first.")
+            return
+        try:
+            next_label = partition.next_free_label()
+        except ValueError as exc:
+            refresh(f"Cannot split that out: {exc}")
+            return
+        if next_label == FILL_LABEL:
+            refresh(f"Cannot split that out: label {FILL_LABEL} is reserved for {FILL_NAME}.")
             return
         if not node_voxels.get(sid):
             refresh(f"{structures[sid]['name']} has no voxels in this atlas annotation -- "
@@ -3593,6 +3986,7 @@ def _add_partition_panel(viewer, paint_layer, partition, structures, node_voxels
     listing.currentRowChanged.connect(on_row_changed)
     merge_btn.clicked.connect(merge)
     drop_btn.clicked.connect(drop_group)
+    fill_btn.clicked.connect(paint_fill)
 
     upper = QWidget()
     upper_layout = QVBoxLayout(upper)
@@ -3628,6 +4022,7 @@ def _add_partition_panel(viewer, paint_layer, partition, structures, node_voxels
     row_layout.addWidget(merge_btn)
     row_layout.addWidget(drop_btn)
     lower_layout.addWidget(row)
+    lower_layout.addWidget(fill_btn)
     lower_layout.addWidget(isolate)
     status_box = ontology_tree_ui.scrollable(status, 100)
     status_box.setMaximumHeight(100)
@@ -3727,6 +4122,10 @@ def _run_labels(args):
               f"[resume] this session's dense file will be written to {dense_output_path}, "
               f"leaving that one untouched.")
     partition, seed_note = _seed_partition(args, structures, resume)
+    if FILL_LABEL in partition.groups:
+        raise ValueError(
+            f"the partition uses brush label {FILL_LABEL}, which mode: labels reserves for "
+            f"{FILL_NAME}. Merge some groups back so the partition stays below {FILL_LABEL}.")
     if resume is not None and resume.baseline_labels_path and \
             Path(resume.baseline_labels_path).resolve() != Path(args.labels_path).resolve():
         print(f"WARNING: {resume.sidecar.name} was made against\n"
@@ -3747,12 +4146,30 @@ def _run_labels(args):
 
     state = {"baseline": baseline_for(partition)}
     prefill = state["baseline"].copy()
+    fill_init = np.zeros(sample_arr.shape, dtype=np.uint8)
     if resume is not None:
         for z, plane in resume.planes.items():
             prefill[z] = plane
         print(f"[resume] restored {len(resume.planes)} hand-drawn plane(s) "
               f"{resume.hand_drawn_slices} from {resume.sidecar.name}; the interpolated "
               f"planes were re-derived from {Path(args.labels_path).name}.")
+        for z, plane in load_fill_keyframes(_fill_keyframes_path(resume_path), sample_arr.shape).items():
+            fill_init[z] = plane
+        if fill_planes(fill_init):
+            print(f"[resume] restored missing-tissue defects on planes {fill_planes(fill_init)}")
+        # Older sessions painted missing tissue as FILL_LABEL straight into the
+        # regions layer. Move it onto the defect layer (as one more defect),
+        # and give the regions layer back what the registration had there.
+        legacy = [z for z, plane in resume.planes.items() if np.any(plane == FILL_LABEL)]
+        if legacy:
+            defect = int(fill_init.max()) + 1
+            for z in legacy:
+                hole = prefill[z] == FILL_LABEL
+                fill_init[z][hole & (fill_init[z] == 0)] = defect
+                prefill[z][hole] = state["baseline"][z][hole]
+            print(f"[resume] label {FILL_LABEL} painted in the regions layer on planes {legacy} "
+                  f"moved to the missing-tissue layer as defect {defect}. Split it into separate "
+                  f"defects there if it covers more than one hole.")
 
     viewer, paint_layer = _launch_viewer(
         sample_arr, prefill, scale=display_scale_from_voxel_size(raw_voxel_um),
@@ -3768,6 +4185,11 @@ def _run_labels(args):
     reference = viewer.add_labels(state["baseline"], name="registration as-is (read-only)",
                                   visible=False, opacity=0.4, **scale_kwargs)
     reference.editable = False
+    # Missing tissue, one label per defect (see FILL_LAYER_NAME). On top of the
+    # regions layer so a hole stays visible over the region it sits in.
+    fill_layer = viewer.add_labels(fill_init, name=FILL_LAYER_NAME, opacity=0.7, **scale_kwargs)
+    _widen_brush_size_slider(fill_layer)
+    del fill_init
 
     # What a region PICKED IN THE TREE looks like on this sample, before
     # anything is split out or painted. Drawn from the registration output on
@@ -3874,7 +4296,7 @@ def _run_labels(args):
 
     panel = _add_partition_panel(viewer, paint_layer, partition, structures, atlas.node_voxels,
                                  own_voxels, voxel_mm3, args.min_region_mm3, on_partition_changed,
-                                 on_highlight=highlight_region)
+                                 on_highlight=highlight_region, fill_layer=fill_layer)
 
     def _at(layer, position):
         """The value of `layer` under a world position, or None off the grid.
@@ -3894,6 +4316,8 @@ def _run_labels(args):
         group = partition.groups.get(value)
         if group is not None:
             return group.name
+        if value == FILL_LABEL:
+            return FILL_NAME
         return "background" if not value else f"unassigned label {value}"
 
     def on_mouse_move(_viewer, event):
@@ -3914,6 +4338,9 @@ def _run_labels(args):
         extra = ()
         if label is not None and was is not None and label != was:
             extra = (f"REPAINTED as {described(label)} [{label}], was {described(was)}",)
+        defect = _at(fill_layer, event.position)
+        if defect:
+            extra = extra + (f"MISSING TISSUE defect {defect}",)
         hover.show(None if index is None else sid, extra)
 
     # On the VIEWER, not on the paint layer: napari delivers layer mouse
@@ -3931,6 +4358,9 @@ def _run_labels(args):
                 "Correct a plane anywhere and the WHOLE plane becomes a keyframe -- every\n"
                 "region on it, not just what you repainted. Planes between two keyframes\n"
                 "are interpolated; planes outside them stay empty in the guide.\n"
+                f"Missing tissue goes on its own layer, '{FILL_LAYER_NAME}': one label\n"
+                "per hole (button 'Missing tissue: start a NEW defect'), each interpolated\n"
+                "only between its own planes.\n"
                 "The bar along the bottom names the atlas region under the cursor and its\n"
                 "ancestors; tick 'atlas regions (all, read-only)' in the layer list to see\n"
                 "every region the registration produced, not just the brush labels.")
@@ -3939,7 +4369,8 @@ def _run_labels(args):
 
     def export():
         planes = sorted(plane_keyframes(paint_layer.data, state["baseline"]))
-        if not planes:
+        holes = fill_planes(fill_layer.data)
+        if not planes and not holes:
             print("Nothing differs from the registration yet -- nothing to export.\n"
                   + describe())
             return
@@ -3950,10 +4381,36 @@ def _run_labels(args):
               f"{sample_arr.shape[2]}. On the raw grid this takes a while (one distance "
               f"transform per region per keyframe gap).")
 
-        result = labels_export(paint_layer.data, state["baseline"])
+        result = labels_export(paint_layer.data, state["baseline"]) if planes else SimpleNamespace(
+            guide=np.zeros_like(state["baseline"]), atlas=state["baseline"].copy(),
+            hand_drawn_slices=[], slices_by_label={}, voxels_by_label={},
+            overlap_pairs={}, n_contested=0)
+        # Legacy only (resume moves it to the defect layer): a 255 still
+        # painted in the regions layer is interpolated with the regions.
+        if FILL_LABEL in result.slices_by_label:
+            print(f"WARNING: label {FILL_LABEL} is painted in the regions layer -- it is "
+                  f"interpolated with the regions there. Paint missing tissue on "
+                  f"'{FILL_LAYER_NAME}' instead.")
+        fill_result = interpolate_fill_defects(fill_layer.data) if holes else None
+        fill_keyframes_path = save_fill_keyframes(_fill_keyframes_path(dense_output_path),
+                                                  fill_layer.data)
+        if fill_result is not None:
+            # Over the regions in the guide, as a 255 painted there always was:
+            # the pipeline hands the hole to the bordering guide region itself.
+            # The dense file stays regions-only; the defects have their .npz.
+            paste_fill(result.guide, fill_result, FILL_LABEL)
+            result.slices_by_label = dict(result.slices_by_label)
+            result.slices_by_label[FILL_LABEL] = sorted(
+                set(result.slices_by_label.get(FILL_LABEL, [])) | set(holes))
+            result.voxels_by_label = {lab: int(np.count_nonzero(result.guide == lab))
+                                      for lab in result.slices_by_label}
         region_ids = partition.region_ids()
         region_names = partition.region_names(structures)
         painted = set(result.slices_by_label)
+        fill_labels = [FILL_LABEL] if FILL_LABEL in painted else []
+        # For the printout and warnings only (see guide mode's display_labels):
+        # the fill label has no ontology id and must not reach region_ids.
+        display_names = dict(region_names, **{lab: [FILL_NAME] for lab in fill_labels})
         for volume, path in ((result.guide, args.output_path), (result.atlas, dense_output_path)):
             out = sitk.GetImageFromArray(volume)
             out.CopyInformation(raw_sitk)   # the raw stack's own (1,1,1) -- see the module docstring
@@ -3970,31 +4427,47 @@ def _run_labels(args):
             {lab: names for lab, names in region_names.items() if lab in painted},
             sample_arr.shape[0], spacing_xyz=raw_sitk.GetSpacing(),
             region_ids={lab: ids for lab, ids in region_ids.items() if lab in painted},
-            atlas_info=atlas_info)
+            atlas_info=atlas_info, fill_labels=fill_labels)
         keyframes_path = write_labels_sidecar(
             dense_output_path, args.output_path, args.labels_path, result, partition,
             structures, sample_arr.shape[0],
             grids={"raw_shape_zyx": list(sample_arr.shape),
                    "raw_voxel_size_um_xyz": list(raw_voxel_um),
                    "labels_shape_zyx": list(fine_labels.shape),
-                   "labels_voxel_size_um_xyz": list(fine_voxel_um)})
+                   "labels_voxel_size_um_xyz": list(fine_voxel_um)},
+            fill_defects=fill_result.slices_by_defect if fill_result is not None else None,
+            fill_keyframes_path=fill_keyframes_path)
 
         reposition_paths = _export_reposition(reposition_state, args.output_path)
         lines = [f"Wrote {args.output_path}          (sparse guide -- re-register with this)",
                  f"Wrote {dense_output_path}   (dense -- re-open this to keep drawing)",
                  f"Wrote {regions_path}", f"Wrote {slices_path}", f"Wrote {keyframes_path}", "",
                  f"Keyframe planes ({len(result.hand_drawn_slices)}): {result.hand_drawn_slices}"]
+        if fill_keyframes_path is not None:
+            lines.insert(5, f"Wrote {fill_keyframes_path}   (missing-tissue defects, hand-drawn planes)")
         lines[5:5] = [f"Wrote {path}" for path in reposition_paths]
         for label in sorted(result.slices_by_label):
-            lines.append(f"  label {label} ({_label_name(label, region_names)}):  "
+            lines.append(f"  label {label} ({_label_name(label, display_names)}):  "
                          f"{len(result.slices_by_label[label])} planes -> "
                          f"{result.voxels_by_label[label]} voxels")
+        if fill_result is not None:
+            for defect, zs in fill_result.slices_by_defect.items():
+                lines.append(f"    missing-tissue defect {defect}: planes {zs} -> "
+                             f"{fill_result.voxels_by_defect[defect]} voxels")
+            lines += [f"WARNING: {w}" for w in fill_export_warnings(fill_result)]
         # Only the painted groups: guide mode warns about a configured label
         # with no outline because there it means "you forgot to draw it", but
         # a partition legitimately covers the whole brain while any one sample
         # only spans part of it.
-        painted_names = {lab: names for lab, names in region_names.items() if lab in painted}
-        lines += [f"WARNING: {w}" for w in guide_export_warnings(result, painted_names)]
+        painted_names = {lab: names for lab, names in display_names.items() if lab in painted}
+        # FILL_LABEL's planes are the union of every defect's: its "only one
+        # plane" check is per defect, in fill_export_warnings, not here.
+        regions_only = SimpleNamespace(**dict(vars(result), slices_by_label={
+            lab: zs for lab, zs in result.slices_by_label.items()
+            if not (lab == FILL_LABEL and fill_result is not None)}))
+        lines += [f"WARNING: {w}" for w in guide_export_warnings(
+            regions_only, {lab: names for lab, names in painted_names.items()
+                           if lab in regions_only.slices_by_label})]
         lines += [f"WARNING: {w}" for w in labels_export_warnings(
             result, partition, structures, own_voxels, sample_arr.shape[0],
             node_voxels=atlas.node_voxels, voxel_mm3=voxel_mm3, min_mm3=args.min_region_mm3)]
@@ -4005,7 +4478,7 @@ def _run_labels(args):
                   guide_regions_yaml_snippet(
                       {lab: ids for lab, ids in region_ids.items() if lab in painted},
                       region_names, args.output_path, voxel_size_um=raw_voxel_um,
-                      atlas_exclude_ids=exclude,
+                      atlas_exclude_ids=exclude, fill_labels=fill_labels,
                       voxel_size_note="# the raw stack's own (x,y,z) um, same grid as mode: guide")]
 
         print("\n".join(lines))
@@ -4025,8 +4498,12 @@ def _run_labels(args):
                 f"Bulk relabel {src} -> {dst} touched every plane it appears on -- each of "
                 f"those is now a keyframe.\n" + describe()))),
         ("Erase", _erase_controls(viewer, paint_layer)),
+        ("Edited planes", _edited_planes_controls(
+            viewer, paint_layer,
+            scan=lambda: sorted(plane_keyframes(paint_layer.data, state["baseline"])),
+            check=lambda z: bool(np.any(paint_layer.data[z] != state["baseline"][z])))),
         ("Reposition", reposition_section),
-        ("Display", _display_controls([paint_layer, reference, atlas_regions,
+        ("Display", _display_controls([paint_layer, fill_layer, reference, atlas_regions,
                                        reposition_state.fragments_layer])),
     ], name="Export & tools",
        header=_sample_banner(args.image_path, [
@@ -4328,7 +4805,7 @@ def selftest_sidecars(interp, tmp_dir):
         SHAPE[0], spacing_xyz=(1.0, 1.0, 1.0), region_ids=region_ids,
         atlas_info={"annotation_path": "/atlas/P04_annotations.nii.gz",
                     "ontology_path": "/atlas/DevCCFv1_ontology.json"},
-        damage_labels=[9])
+        damage_labels=[9], fill_labels=[7])
 
     assert regions_path.name == "s12t_guide_sample.regions.json", regions_path
     assert slices_path.name == "s12t_guide_sample.annotated_slices.json", slices_path
@@ -4340,6 +4817,7 @@ def selftest_sidecars(interp, tmp_dir):
     # Damage labels live under their own key, never inside regions/region_ids
     # (they have no ontology id for the pipeline to pair with).
     assert regions["damage_labels"] == [9], regions["damage_labels"]
+    assert regions["fill_labels"] == [7], regions["fill_labels"]
     assert regions["annotated_slices"] == {"1": [0, 4, 8], "2": [2, 6]}, regions["annotated_slices"]
     assert regions["image_path"] == "/data/s12t/registration.tif"
     assert regions["atlas"]["ontology_path"].endswith("DevCCFv1_ontology.json"), regions["atlas"]
@@ -4348,11 +4826,13 @@ def selftest_sidecars(interp, tmp_dir):
     # The paste-ready pipeline snippet must carry the IDS (names are a comment
     # only -- two authorities that can disagree is what ids exist to remove).
     snippet = guide_regions_yaml_snippet(region_ids, region_labels, out_path,
-                                         voxel_size_um=[2.6, 2.6, 32.0], damage_labels=[9])
+                                         voxel_size_um=[2.6, 2.6, 32.0], damage_labels=[9],
+                                         fill_labels=[7])
     parsed = yaml.safe_load(snippet)["mask"]["guide_regions"]
     assert parsed["atlas_ids"] == {1: [15751, 15756], 2: [15623]}, parsed
     assert parsed["voxel_size_um"] == [2.6, 2.6, 32.0], parsed
     assert parsed["damage_labels"] == [9], parsed
+    assert parsed["fill_labels"] == [7], parsed
     assert "atlas_names" not in parsed, parsed
 
     # Same key registration_eval.load_region_annotation_hint() reads. Asserted
@@ -4461,7 +4941,13 @@ def selftest_config_normalizers():
     assert _normalize_damage_labels([], {1: ["cortex"]}, {}) == []
     rejects(lambda v: _normalize_damage_labels(v, {}, {}), [0], ">= 1")
     rejects(lambda v: _normalize_damage_labels(v, {}, {}), ["cortex"], "integers")
-    rejects(lambda v: _normalize_damage_labels(v, {9: ["cortex"]}, {}), [9], "cannot both")
+    rejects(lambda v: _normalize_damage_labels(v, {9: ["cortex"]}, {}), [9], "cannot also")
+    # fill_labels goes through the same normalizer, and may not share a label
+    # with damage_labels -- excluding and filling are opposite instructions.
+    assert _normalize_damage_labels([7], {}, {}, key="fill_labels", other=[9]) == [7]
+    rejects(lambda v: _normalize_damage_labels(v, {}, {}, key="fill_labels", other=[9]),
+            [9], "both damage_labels and fill_labels")
+    rejects(lambda v: _normalize_damage_labels(v, {}, {}, key="fill_labels"), [0], "fill_labels")
 
     assert _normalize_voxel_size_um([2.6, 2.6, 32.0]) == [2.6, 2.6, 32.0]
     assert _normalize_voxel_size_um(None) is None
@@ -4582,6 +5068,18 @@ def selftest_seed_assignment():
         raise AssertionError("damage + region on one label must raise")
     except ValueError:
         pass
+
+    # fill_labels seed as their own sentinel, and refuse the same overlaps.
+    assignment, _ = _seed_assignment(region_labels={}, region_ids={1: [101]},
+                                     structures=structures, damage_labels=[9], fill_labels=[7])
+    assert assignment[7] == [FILL_ID] and assignment[9] == [DAMAGE_ID], assignment
+    for bad in ({"region_ids": {7: [101]}, "fill_labels": [7]},
+                {"region_ids": {}, "damage_labels": [7], "fill_labels": [7]}):
+        try:
+            _seed_assignment(region_labels={}, structures=structures, **bad)
+            raise AssertionError(f"{bad} must raise")
+        except ValueError:
+            pass
     print("   ok")
 
 
@@ -4606,6 +5104,8 @@ def selftest_assignment_rows():
     # it via the sentinel instead of KeyErroring on structures[-1].
     rows = assignment_rows({5: [DAMAGE_ID]}, structures)
     assert rows == [(5, [(DAMAGE_ID, DAMAGE_NAME)])], rows
+    rows = assignment_rows({6: [FILL_ID]}, structures)
+    assert rows == [(6, [(FILL_ID, FILL_NAME)])], rows
     print("   ok")
 
 
@@ -4684,6 +5184,45 @@ def selftest_labels_export_sparse_vs_dense():
 
     assert set(result.slices_by_label) == {1, 2}, result.slices_by_label
     assert result.slices_by_label[1] == [2, 6], result.slices_by_label
+    print("   ok")
+
+
+def selftest_fill_defects_stay_separate(interp, tmp_dir):
+    print("14b. mode labels: missing-tissue defects interpolate on their own planes only")
+    fill = np.zeros((12, 30, 30), dtype=np.uint8)
+    _box(fill, [1, 3], 1, 5, 15, 5, 15)            # hole 1: z 1..3
+    _box(fill, [7, 10], 2, 8, 18, 8, 18)           # hole 2: z 7..10, same xy area
+    result = interpolate_fill_defects(fill, interpolate=interp)
+    union = paste_fill(np.zeros(fill.shape, dtype=np.uint8), result, FILL_LABEL)
+
+    assert result.slices_by_defect == {1: [1, 3], 2: [7, 10]}, result.slices_by_defect
+    assert union[2].any() and union[8].any(), "each defect must fill between its own planes"
+    assert not union[4:7].any(), \
+        "the gap between two defects must stay empty -- they must not be bridged"
+    assert not union[0].any() and not union[11].any()
+    # Cropped to each defect's box == interpolating on the whole volume.
+    for defect in (1, 2):
+        kf = {z: fill[z] == defect for z in result.slices_by_defect[defect]}
+        whole = np.asarray(interp(kf, fill.shape), dtype=bool)
+        piece = paste_fill(np.zeros(fill.shape, dtype=np.uint8),
+                           SimpleNamespace(pieces=[p for p in result.pieces if p[0] == defect]), 1)
+        assert np.array_equal(whole, piece.astype(bool)), f"defect {defect}: crop drifted"
+    assert result.n_contested == 0, result.n_contested
+    assert not fill_export_warnings(result), fill_export_warnings(result)
+
+    single = fill.copy()
+    single[10] = 0                                  # defect 2 now on one plane only
+    assert any("defect 2" in w for w in fill_export_warnings(
+        interpolate_fill_defects(single, interpolate=interp)))
+
+    path = Path(tmp_dir) / "x_fill_keyframes.npz"
+    save_fill_keyframes(path, fill)
+    back = load_fill_keyframes(path, fill.shape)
+    assert sorted(back) == [1, 3, 7, 10], sorted(back)
+    assert all(np.array_equal(back[z], fill[z]) for z in back)
+    assert load_fill_keyframes(path, (1, 2, 3)) == {}, "a different stack must not be restored"
+    save_fill_keyframes(path, np.zeros_like(fill))
+    assert not path.exists(), "erasing every defect must remove the stale file"
     print("   ok")
 
 
@@ -4845,6 +5384,8 @@ def run_selftests():
     # mode: labels -- painting on a registration result (see that section above)
     selftest_plane_keyframes_are_whole_planes()
     selftest_labels_export_sparse_vs_dense()
+    with tempfile.TemporaryDirectory() as tmp:
+        selftest_fill_defects_stay_separate(interp, tmp)
     selftest_recollapse_keeps_edits()
     selftest_yaml_snippet_carries_exclusions()
     selftest_labels_voxel_size()

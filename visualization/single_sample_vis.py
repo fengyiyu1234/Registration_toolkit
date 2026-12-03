@@ -10,13 +10,15 @@ import os
 import glob
 import json
 import re
+import time
 import html
 import yaml
 
 
 from PyQt5.QtWidgets import (QComboBox, QLabel, QVBoxLayout, QHBoxLayout, QWidget, QFrame,
                              QCheckBox, QLineEdit, QPushButton, QDoubleSpinBox,
-                             QFileDialog, QMessageBox, QSpinBox, QApplication)
+                             QFileDialog, QMessageBox, QSpinBox, QApplication,
+                             QTreeWidget, QAbstractItemView)
 from PyQt5.QtCore import Qt
 
 # Run as `python visualization/<name>.py`, so sys.path[0] is visualization/, not
@@ -66,6 +68,15 @@ _REQUIRED_KEYS = ("sample_dir", "std_atlas_path", "ontology_json_path")
 # 的，两条边都能拖。以前这里写的是 setMaximumWidth(320)，结果就是脑区名一长
 # 就只能看见开头几个字、还拖不宽。
 PANEL_START_WIDTH_PX = 340
+
+# 左侧脑区树面板的起始宽度和名字列的起始宽度（同 atlas_view：都只是起点，能拖）。
+# ontology 有 2-12 层深，太窄的话深层节点全是缩进。
+REGION_DOCK_START_WIDTH_PX = 420
+REGION_NAME_COLUMN_WIDTH_PX = 300
+# 脑区树的列：名字 / 当前标签卷里的体素数 / 细胞数 / id。前三列和 id 的位置是
+# ontology_tree_ui.populate_ontology_tree 定的（它只填 名字/体素/id），细胞数是
+# 这里追加的第 4 列。
+TREE_COL_VOXELS, TREE_COL_ID, TREE_COL_CELLS = 1, 2, 3
 
 
 class OntologyManager:
@@ -183,6 +194,32 @@ class OntologyManager:
         """一个真实 id 在标签体积里可能以哪些数值出现（自己 + float32 别名）。"""
         alias = self.id_to_f32.get(int(region_id))
         return (int(region_id), alias) if alias is not None else (int(region_id),)
+
+    def subtree_ids(self, region_ids):
+        """选中的节点连同全部后代的 id 集合。
+
+        脑区树里点的经常是中间层节点（比如 Isocortex），标签卷和细胞表里存的却
+        是叶子 id，只按节点自己的 id 找什么都亮不起来。structure_id_path 是根到
+        自身的整条链，链上出现了任何一个选中节点的，就是它的后代（或它自己）。
+        """
+        wanted = {int(r) for r in region_ids}
+        return {sid for sid, info in self.structures.items()
+                if wanted.intersection(info["structure_id_path"])}
+
+    def count_per_node(self, values, counts):
+        """{节点 id: 计数（含全部后代）}，values 是标签卷 / 细胞表里的 atlas id。
+
+        先把 float32 舍入过的值换回真实 id（见 resolve_label_value），再交给
+        atlas_reference.voxels_per_ontology_node 把每个计数记到自身和每一级祖先上，
+        和 atlas_view 的 Voxels 列是同一个口径。
+        """
+        merged = {}
+        for v, c in zip(values, counts):
+            rid, _ = self.resolve_label_value(v)
+            if rid is not None and rid > 0:
+                merged[rid] = merged.get(rid, 0) + int(c)
+        return atlas_reference.voxels_per_ontology_node(
+            self.structures, list(merged), list(merged.values()))
 
     def get_name(self, region_id, key='id'):
         if key == 'graph_order':
@@ -365,6 +402,23 @@ class DataLoader:
             return sitk.GetArrayFromImage(sitk.ReadImage(path))
 
         size_gb = os.path.getsize(path) / 2**30
+        # 放得下就整卷读进内存：懒加载每拖一层滑条都要重新读盘，图在网络盘（Y: 是
+        # HPC 共享盘）上时每层都走一趟网络，拖起来一卡一卡，CPU/内存却都很闲。
+        # 只读一次、之后切层全在内存里。只在占可用内存不到 1/4 时这么做，大到放不下
+        # 的才退回下面的懒加载。
+        try:
+            import psutil
+            avail_gb = psutil.virtual_memory().available / 2**30
+        except Exception:
+            avail_gb = 0.0
+        if size_gb <= 0.25 * avail_gb:
+            t0 = time.perf_counter()
+            arr = tifffile.imread(path)
+            print(f"   ↳ read into memory ({size_gb:.1f} GB, shape={arr.shape}) in "
+                  f"{time.perf_counter() - t0:.0f} s; slicing no longer touches the disk")
+            return arr
+        print(f"   ↳ {size_gb:.1f} GB is too large for the {avail_gb:.0f} GB of free memory, "
+              "opening lazily (each plane is read from disk as you scroll)")
         try:
             arr = tifffile.memmap(path, mode='r')
             print(f"   ↳ opened as a memmap ({size_gb:.1f} GB, shape={arr.shape}), read on demand")
@@ -834,7 +888,11 @@ class MainController:
         # 切背景细胞重建图层后照旧，搜索高亮也只取开着的类别。默认全关：细胞点铺满
         # 整卷会盖住图谱轮廓，先看配准、再按需打开。
         self.cell_visible = {}
-        self.last_search_mode = "Exact"
+        # 左侧脑区树里当前选中的节点（atlas id）。高亮、细胞筛选、导出都只认它，
+        # 切视图 / 切背景细胞 / 开关细胞类别后按它重算（perform_search）。
+        self.selected_region_ids = []
+        self.region_items = {}          # id -> QTreeWidgetItem，setup_ui 里建
+        self.region_presence = {}       # id -> 体素数+细胞数，"只看本样本有的"过滤用
 
         # 🔥 细胞密度热图：两个视图各自的显示网格（(z,y,x) 形状 + 体素微米数），
         # 由 load_sample_*_view 在旋转之后填。热图直接画在这张网格上，所以它跟
@@ -852,7 +910,7 @@ class MainController:
         self.flagged_cells = []       # list[dict], persists across Native/Atlas views
         self.last_clicked_cell = None # dict, most recent cell click (candidate to pin)
         self.flag_layer = None        # current napari points layer showing pins for this view
-        self.last_highlighted_df = pd.DataFrame()  # last Search Regions result, for bulk export
+        self.last_highlighted_df = pd.DataFrame()  # last region-tree selection result, for bulk export
 
         self.setup_ui()
         self.setup_callbacks()
@@ -921,6 +979,7 @@ class MainController:
                 # provenance -- see DataLoader.load_cells_from_registration).
                 layer.features = pd.DataFrame({
                     'Region': sub_df['region'].values,
+                    'LabelId': sub_df['label_id'].values,
                     'Class': sub_df['class_name'].values,
                     'Tile': sub_df['tile_name'].values,
                     'Slice': sub_df['slice_name'].values,
@@ -1075,67 +1134,145 @@ class MainController:
               f"{tuple(self.density_grid_shape)} at {tuple(round(v, 3) for v in voxel_um)} µm, "
               f"σ={sigma_um:g} µm, peak {peak:,.0f} cells/mm³{note}")
 
-    def perform_search(self, search_mode=None):
-        if search_mode is not None:
-            self.last_search_mode = search_mode
-        search_mode = self.last_search_mode
+    def perform_search(self):
+        """按左侧脑区树当前选中的节点，重算图谱高亮和细胞高亮。
 
-        keyword = self.input_search.text().strip()
+        选中一个节点 = 它自己 + 全部后代（OntologyManager.subtree_ids）；Ctrl/Shift
+        多选取并集。图谱和细胞都按 atlas id 匹配，不再按名字字符串 —— 名字匹配
+        选 "Isocortex" 时一个细胞都对不上（细胞表里写的是叶子脑区的名字）。
+        """
         self.last_highlighted_df = pd.DataFrame()
+        sids = list(self.selected_region_ids)
 
-        if not keyword:
+        if not sids:
             if self.highlight_cells is not None: self.highlight_cells.data = np.empty((0, 3))
             if self.highlight_atlas is not None and self.current_atlas_labels is not None:
                 self.highlight_atlas.data = np.zeros_like(self.current_atlas_labels)
-            self.viewer.status = "Ready."
+            self._set_region_status("Nothing selected. Pick a region in the tree (Ctrl/Shift-click "
+                                    "for several) or click one in the image.")
             return
 
-        self.viewer.status = f"Searching: {keyword}..."
+        wanted = self.ontology.subtree_ids(sids)
+        names = [self.ontology.structures[s]["name"] for s in sids if s in self.ontology.structures]
+        shown = ", ".join(names[:3]) + (f" … (+{len(names) - 3})" if len(names) > 3 else "")
 
-        # 1. 过滤 Atlas。name_to_id 是 atlas 原始 id 空间的表，标签体积里存的也是
-        #    原始 id，两边编号空间一致（细胞那边的 graph_order 不参与这一步）。
-        matched_ids = []
-        if search_mode == 'Exact':
-            for name, region_id in self.ontology.name_to_id.items():
-                if name.lower() == keyword.lower(): matched_ids.append(region_id)
-        else:
-            for name, region_id in self.ontology.name_to_id.items():
-                if keyword.lower() in name.lower(): matched_ids.append(region_id)
-        # float32 存的图谱里大 id 会被舍入（见 OntologyManager 的 f32 别名），
-        # 只按真实 id 找会漏掉整块脑区。
-        matched_ids = [v for rid in matched_ids
-                       for v in self.ontology.label_value_variants(rid)]
-
+        # 1. 图谱高亮。float32 存的图谱里大 id 会被舍入（见 OntologyManager 的 f32
+        #    别名），只按真实 id 找会漏掉整块脑区，所以每个 id 连同别名一起找。
+        n_voxels = None
         if self.highlight_atlas is not None and self.current_atlas_labels is not None:
-            if matched_ids:
-                mask = np.isin(self.current_atlas_labels, matched_ids)
-                h_data = np.zeros_like(self.current_atlas_labels)
-                h_data[mask] = self.current_atlas_labels[mask]
-                self.highlight_atlas.data = h_data
-            else:
-                self.highlight_atlas.data = np.zeros_like(self.current_atlas_labels)
+            values = [v for rid in wanted for v in self.ontology.label_value_variants(rid)]
+            mask = np.isin(self.current_atlas_labels, values)
+            h_data = np.zeros_like(self.current_atlas_labels)
+            h_data[mask] = self.current_atlas_labels[mask]
+            self.highlight_atlas.data = h_data
+            n_voxels = int(mask.sum())
 
-        # 2. 过滤 Cells
-        if not self.current_cells_df.empty:
-            active_classes = [name for name, on in self.cell_visible.items() if on]
-            if search_mode == 'Exact':
-                region_mask = self.current_cells_df['region'].str.lower() == keyword.lower()
-            else:
-                region_mask = self.current_cells_df['region'].str.contains(keyword, case=False, regex=False)
-                
-            class_mask = self.current_cells_df['class_name'].isin(active_classes)
-            subset_df = self.current_cells_df[region_mask & class_mask]
-            
-            # --- 新增：搜索高亮时同步排除背景细胞 ---
+        # 2. 细胞高亮：只取图层开着的类别（关着的类别连点都不画，高亮出来反而误导）。
+        n_cells, n_cells_all = 0, 0
+        if not self.current_cells_df.empty and self.highlight_cells is not None:
+            df = self.current_cells_df
             if hasattr(self, 'cb_show_bg') and not self.cb_show_bg.isChecked():
-                subset_df = subset_df[subset_df['mapped_id'] != 0]
-            # ----------------------------------------
-
-            subset_points = subset_df[['z', 'y', 'x']].values
-
-            self.highlight_cells.data = subset_points if len(subset_points) > 0 else np.empty((0, 3))
+                df = df[df['mapped_id'] != 0]
+            in_region = df[df['label_id'].isin(wanted)]
+            active_classes = [name for name, on in self.cell_visible.items() if on]
+            subset_df = in_region[in_region['class_name'].isin(active_classes)]
+            pts = subset_df[['z', 'y', 'x']].values
+            self.highlight_cells.data = pts if len(pts) else np.empty((0, 3))
             self.last_highlighted_df = subset_df.copy()
-            self.viewer.status = f"✅ [{search_mode}] Found {len(matched_ids)} regions | Cells: {len(subset_points)}"
+            n_cells, n_cells_all = len(subset_df), len(in_region)
+
+        parts = [f"<b>{html.escape(shown)}</b>"]
+        if n_voxels is not None:
+            parts.append(f"{n_voxels:,} voxels highlighted")
+        if not self.current_cells_df.empty:
+            parts.append(f"{n_cells:,} cells highlighted"
+                         + (f" ({n_cells_all:,} in total; only cell layers that are switched "
+                            f"on are highlighted)" if n_cells != n_cells_all else ""))
+        self._set_region_status(" · ".join(parts))
+
+    def _set_region_status(self, text):
+        if getattr(self, 'lbl_region_status', None) is not None:
+            self.lbl_region_status.setText(text)
+
+    # --- 🌳 脑区树 ---
+
+    def _refresh_region_counts(self):
+        """换了视图（标签卷 / 细胞表变了）之后，重算树上每个节点的体素数和细胞数。
+
+        数的是当前视图的标签卷：Native 视图是变形回样本的标签图，Atlas 视图是标准
+        图谱。pandas 的 value_counts 是哈希计数，几千万体素一两秒，比 np.unique
+        的整卷排序快得多；标签值可达 6e8，bincount 用不了。
+        """
+        voxels, cells = {}, {}
+        if self.current_atlas_labels is not None:
+            vc = pd.Series(np.asarray(self.current_atlas_labels).ravel()).value_counts(sort=False)
+            voxels = self.ontology.count_per_node(vc.index.values, vc.values)
+        if not self.current_cells_df.empty:
+            vc = self.current_cells_df['label_id'].value_counts(sort=False)
+            cells = self.ontology.count_per_node(vc.index.values, vc.values)
+
+        self.region_presence = {sid: voxels.get(sid, 0) + cells.get(sid, 0)
+                                for sid in set(voxels) | set(cells)}
+        for sid, item in self.region_items.items():
+            nv, nc = voxels.get(sid, 0), cells.get(sid, 0)
+            item.setText(TREE_COL_VOXELS, f"{nv:,}" if nv else "—")
+            item.setText(TREE_COL_CELLS, f"{nc:,}" if nc else "—")
+            # 灰掉而不是删掉：保留真实的树形，空节点的整棵子树也必然是空的
+            # （计数会记到每一级祖先上），所以不会藏住任何能选的后代。
+            item.setDisabled(not (nv or nc))
+        self._refresh_region_filter()
+
+    def _refresh_region_filter(self):
+        text = self.input_region_filter.text()
+        visible = atlas_reference.visible_tree_ids(
+            self.ontology.structures, self.region_presence, text,
+            self.cb_region_present_only.isChecked())
+        for sid, item in self.region_items.items():
+            item.setHidden(sid not in visible)
+        if text.strip():
+            self.region_tree.expandAll()
+
+    def _on_region_tree_selection(self):
+        self.selected_region_ids = [item.data(0, Qt.UserRole)
+                                    for item in self.region_tree.selectedItems()]
+        self.perform_search()
+
+    def select_region(self, region_id):
+        """在树里选中某个脑区（图像上点了它 / 点了一个细胞时），并滚到它。
+
+        选中会触发 itemSelectionChanged -> perform_search，高亮跟着走。被过滤
+        藏起来的节点先清掉过滤再选，不然选中了也看不见。
+        """
+        rid, _ = self.ontology.resolve_label_value(region_id)
+        item = self.region_items.get(rid)
+        if item is None:
+            return False
+        if item.isHidden():
+            self.input_region_filter.clear()      # textChanged -> 重新过滤
+            if item.isHidden():                   # "只看本样本有的" 把它藏了
+                self.cb_region_present_only.setChecked(False)
+        parent = item.parent()
+        while parent is not None:
+            parent.setExpanded(True)
+            parent = parent.parent()
+        self.region_tree.setCurrentItem(item)     # 单选，替换掉之前的选择
+        self.region_tree.scrollToItem(item, QAbstractItemView.PositionAtCenter)
+        return True
+
+    def jump_to_selection(self):
+        """把当前切面和视野中心移到高亮区域的中间。"""
+        if self.highlight_atlas is not None and self.highlight_atlas.data.any():
+            centre = atlas_reference.mask_centre_index(self.highlight_atlas.data != 0)
+        elif not self.last_highlighted_df.empty:
+            centre = tuple(np.median(self.last_highlighted_df[['z', 'y', 'x']].values, axis=0))
+        else:
+            self._set_region_status("Nothing highlighted to jump to.")
+            return
+        if centre is None:
+            return
+        for axis, value in enumerate(centre):
+            self.viewer.dims.set_point(axis, float(value))
+        self.viewer.camera.center = tuple(float(v) for v in centre)
 
     # --- 视图加载 ---
 
@@ -1531,6 +1668,7 @@ class MainController:
         self._apply_grid_layout("Atlas Regions")
         self._apply_region_contour()
         self.setup_flag_layer()
+        self._refresh_region_counts()
         # 最后调：它会把当选的那一卷挪到最顶上，得在 _apply_grid_layout 之后。
         self._sync_restored_layer(
             default_on=self._restored_layer_default(self._restored_plan_image))
@@ -1593,6 +1731,7 @@ class MainController:
         self._apply_grid_layout("Atlas Anatomy")
         self._apply_region_contour()
         self.setup_flag_layer()
+        self._refresh_region_counts()
         # 图谱空间里没有"原图几何"可言（细胞的 atlas 坐标本来就是从合拢后的样本
         # 算出来的），这一层不存在，开关跟着收起来。
         self._sync_restored_layer()
@@ -1721,8 +1860,7 @@ class MainController:
         if len(layer.selected_data) > 0:
             idx = list(layer.selected_data)[0]
             full_name = layer.features['Region'].iloc[idx]
-            self.input_search.setText(full_name)
-            self.perform_search("Exact")
+            self.select_region(layer.features['LabelId'].iloc[idx])
 
             pt = layer.data[idx]
             self.last_clicked_cell = {
@@ -1812,13 +1950,13 @@ class MainController:
         self.lbl_flag_count.setText("🚩 0 cells flagged")
 
     def export_highlighted_cells(self):
-        """Bulk export every cell currently matched by Search Regions --
+        """Bulk export every cell currently highlighted by the region tree --
         for when an entire anomalous region/cluster needs its source
         tiles/slices pulled, not just one outlier cell."""
         df = self.last_highlighted_df
         if df is None or df.empty:
-            QMessageBox.information(None, "Info", "No highlighted cells to export. Search for "
-                                    "a region with Search Regions first.")
+            QMessageBox.information(None, "Info", "No highlighted cells to export. Select "
+                                    "a region in the Region tree first (and switch on the Cell: layers you want).")
             return
         path, _ = QFileDialog.getSaveFileName(None, "Export Highlighted Cells", "highlighted_cells.csv", "CSV Files (*.csv)")
         if not path: return
@@ -1863,9 +2001,7 @@ class MainController:
                 for line in self.ontology.get_lineage_lines(rid):
                     print(f"   {line}")
 
-                if name and not name.startswith("Region"):
-                    self.input_search.setText(name)
-                    self.perform_search("Exact")
+                self.select_region(rid)
 
     def _add_panel(self, widget, name, stretch=True):
         """右侧一个 dock：可缩窄、起始宽度统一。"""
@@ -1887,7 +2023,8 @@ class MainController:
     def setup_ui(self):
         """三个右侧面板 + 底部脑区条：
 
-          1. Workspace & Search —— 视图切换、显示选项、脑区搜索/导出
+          0. Region tree（左侧）—— ontology 树：过滤搜索 / 直接展开浏览、高亮、导出
+          1. Workspace          —— 视图切换、显示选项
           2. Density & Flags    —— 细胞密度热图、可疑细胞标记
           3. Video Export       —— 滑块扫一遍录成视频
           底部 Region under cursor —— 鼠标下的脑区 + 上级链，涂成该脑区的颜色
@@ -1900,12 +2037,13 @@ class MainController:
         # 一大截高度还要不回来。包进滚动区并给个显式下限，拖到多矮都行，装不下
         # 的行改成滚动而不是被裁掉。
         ontology_tree_ui.free_layer_controls_height(self.viewer)
+        self._setup_region_tree_panel()
         self._setup_workspace_panel()
         self._setup_density_flag_panel()
         self._setup_video_panel()
         self._setup_hover_bar()
 
-    # ---------- 1. Workspace & Search ----------
+    # ---------- 1. Workspace ----------
 
     def _setup_workspace_panel(self):
         dock = QWidget()
@@ -1971,27 +2109,91 @@ class MainController:
         hint.setWordWrap(True)
         layout.addWidget(hint)
 
-        self._hline(layout)
+        self._add_panel(dock, "Workspace")
 
-        layout.addWidget(QLabel("<b>🔍 Search Regions:</b>"))
-        self.input_search = QLineEdit(); self.input_search.setPlaceholderText("Region name...")
-        self.input_search.returnPressed.connect(lambda: self.perform_search())
-        layout.addWidget(self.input_search)
+    # ---------- 🌳 Region tree（左侧） ----------
 
-        h_search_btns = QHBoxLayout()
-        btn_fuzzy = QPushButton("Fuzzy Search")
-        btn_exact = QPushButton("Exact Search")
-        btn_fuzzy.clicked.connect(lambda: self.perform_search("Fuzzy"))
-        btn_exact.clicked.connect(lambda: self.perform_search("Exact"))
-        h_search_btns.addWidget(btn_fuzzy)
-        h_search_btns.addWidget(btn_exact)
-        layout.addLayout(h_search_btns)
+    def _setup_region_tree_panel(self):
+        """左侧整列给脑区树，和 atlas_view 的 Region selection 同一套控件
+        （ontology_tree_ui.populate_ontology_tree + atlas_reference.visible_tree_ids）。
+
+        两种用法：
+          - 在上面的框里打字过滤：名字 / 缩写 / id 都能搜，空格分开的每个词都要
+            出现（顺序随意），命中节点的祖先链一起留着，所以深层的也点得到；
+          - 不打字，直接一层层展开树自己找。
+        选中节点 = 它和全部后代一起高亮（图谱 + 细胞）；Ctrl/Shift 多选取并集。
+
+        跟 napari 自己的 layer controls 叠成标签页而不是上下挤：树有 2-12 层深，
+        只分到半列高度的话大半都得滚动才看得到；layer list（开关 Cell: 图层要
+        常用）不动。
+        """
+        dock = QWidget()
+        ontology_tree_ui.shrinkable(dock)
+        layout = QVBoxLayout(dock)
+
+        caption = QLabel("Type to filter by name / acronym / id (words in any order), or "
+                         "expand the tree and browse. Selecting a node highlights it and every "
+                         "region under it; Ctrl/Shift-click to select several.")
+        caption.setWordWrap(True)
+        caption.setStyleSheet("color: #888; font-size: 11px;")
+        layout.addWidget(ontology_tree_ui.shrinkable(caption))
+
+        self.input_region_filter = ontology_tree_ui.shrinkable(QLineEdit())
+        self.input_region_filter.setPlaceholderText("Filter regions: name / acronym / id ...")
+        self.input_region_filter.setClearButtonEnabled(True)
+        layout.addWidget(self.input_region_filter)
+
+        self.cb_region_present_only = ontology_tree_ui.shrinkable(
+            QCheckBox("Only regions present in this view (voxels or cells)"))
+        self.cb_region_present_only.setChecked(True)
+        layout.addWidget(self.cb_region_present_only)
+
+        tree = QTreeWidget()
+        tree.setHeaderLabels(["Region", "Voxels", "id", "Cells"])
+        tree.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        tree.setMinimumHeight(300)
+        ontology_tree_ui.shrinkable(tree)
+        # 先当成"全都有体素"建树（不置灰），真实计数等视图加载完由
+        # _refresh_region_counts 填，那时才知道哪些是空的。
+        self.region_items = ontology_tree_ui.populate_ontology_tree(
+            tree, self.ontology.structures, {sid: 1 for sid in self.ontology.structures})
+        # 顶层只有一个 root 时展开一级，打开就能看到大分区而不是孤零零一个 root。
+        for i in range(tree.topLevelItemCount()):
+            tree.topLevelItem(i).setExpanded(True)
+        tree.resizeColumnToContents(0)
+        tree.header().setStretchLastSection(False)
+        tree.setColumnWidth(0, min(tree.columnWidth(0), REGION_NAME_COLUMN_WIDTH_PX))
+        self.region_tree = tree
+        layout.addWidget(tree, 1)
+
+        self.lbl_region_status = QLabel()
+        self.lbl_region_status.setTextFormat(Qt.RichText)
+        layout.addWidget(ontology_tree_ui.shrinkable(
+            ontology_tree_ui.scrollable(self.lbl_region_status, 48)))
+
+        h_btns = QHBoxLayout()
+        btn_jump = QPushButton("🎯 Jump to selection")
+        btn_clear = QPushButton("Clear")
+        btn_jump.clicked.connect(self.jump_to_selection)
+        btn_clear.clicked.connect(tree.clearSelection)
+        h_btns.addWidget(btn_jump, 1)
+        h_btns.addWidget(btn_clear)
+        layout.addLayout(h_btns)
 
         btn_export_highlight = QPushButton("📤 Export Highlighted Cells (tile/slice)")
         btn_export_highlight.clicked.connect(self.export_highlighted_cells)
         layout.addWidget(btn_export_highlight)
 
-        self._add_panel(dock, "Workspace & Search")
+        self.input_region_filter.textChanged.connect(lambda _t: self._refresh_region_filter())
+        self.cb_region_present_only.toggled.connect(lambda _c: self._refresh_region_filter())
+        tree.itemSelectionChanged.connect(self._on_region_tree_selection)
+
+        added = self.viewer.window.add_dock_widget(dock, area='left', name="Region tree")
+        ontology_tree_ui.set_dock_width(added, REGION_DOCK_START_WIDTH_PX)
+        controls_dock, _list_dock = ontology_tree_ui.napari_layer_docks(self.viewer)
+        ontology_tree_ui.tabify(self.viewer, [added, controls_dock], current=added)
+        self._set_region_status("Nothing selected. Pick a region in the tree (Ctrl/Shift-click "
+                                "for several) or click one in the image.")
 
     # ---------- 2. Density & Flags ----------
 
