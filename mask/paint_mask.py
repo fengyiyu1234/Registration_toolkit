@@ -3161,8 +3161,10 @@ def _run_guide(args):
         # and the warnings -- never into region_labels itself, which feeds the
         # sidecar's `regions` key and would round-trip DAMAGE_NAME into a
         # (bogus) ontology-name lookup on resume.
-        display_labels = dict(region_labels, **{lab: [DAMAGE_NAME] for lab in damage_labels},
-                              **{lab: [FILL_NAME] for lab in fill_labels})
+        # A dict literal, not dict(..., **{...}): the labels are ints, and
+        # ** only takes string keys (TypeError the moment there is one).
+        display_labels = {**region_labels, **{lab: [DAMAGE_NAME] for lab in damage_labels},
+                          **{lab: [FILL_NAME] for lab in fill_labels}}
         # The reposition plan rides along with the guide rather than being
         # exported separately: apply_reposition.py moves the guide outline with
         # the stack, so the two have to describe the same painting session.
@@ -4410,7 +4412,7 @@ def _run_labels(args):
         fill_labels = [FILL_LABEL] if FILL_LABEL in painted else []
         # For the printout and warnings only (see guide mode's display_labels):
         # the fill label has no ontology id and must not reach region_ids.
-        display_names = dict(region_names, **{lab: [FILL_NAME] for lab in fill_labels})
+        display_names = {**region_names, **{lab: [FILL_NAME] for lab in fill_labels}}
         for volume, path in ((result.guide, args.output_path), (result.atlas, dense_output_path)):
             out = sitk.GetImageFromArray(volume)
             out.CopyInformation(raw_sitk)   # the raw stack's own (1,1,1) -- see the module docstring
@@ -4483,6 +4485,19 @@ def _run_labels(args):
 
         print("\n".join(lines))
         panel.refresh()
+
+    _export_body = export
+
+    def export():
+        # Loud on failure: napari shows a traceback in a corner toast, and
+        # closing the window after an export that silently did not happen
+        # loses every plane painted this session.
+        try:
+            _export_body()
+        except Exception:
+            print("\n" + "!" * 78 + "\nEXPORT FAILED -- the guide and dense files were NOT written.\n"
+                  "Do NOT close this window: what you painted exists only in it.\n" + "!" * 78)
+            raise
 
     reposition_section, reposition_state = _reposition_controls(
         viewer, sample_arr, raw_voxel_um,
