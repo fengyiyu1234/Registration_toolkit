@@ -862,6 +862,18 @@ def fragments_on_grid(fragments_path, plan, grid_shape, grid_voxel_um):
     return reposition.densify_fragments(sub)[iz]
 
 
+def _sample_name_from_dir(sample_dir):
+    """样本名。ANTs 输出目录是 <root>/<样本>/<图谱名>（如 TSC10/DeMBA_P5），
+    目录名本身是图谱名，不是样本名；用产物文件前缀
+    (<样本>_labels_in_sample.nii.gz / <样本>_in_atlas.nii.gz) 认出样本，
+    都没有（ClearMap 等）才退回目录名。"""
+    for suffix in ('_labels_in_sample.nii.gz', '_in_atlas.nii.gz'):
+        matches = sorted(glob.glob(os.path.join(sample_dir, '*' + suffix)))
+        if matches:
+            return os.path.basename(matches[0])[:-len(suffix)]
+    return os.path.basename(os.path.normpath(sample_dir))
+
+
 # ================= 🎮 3. 主控制器 =================
 
 class MainController:
@@ -874,8 +886,9 @@ class MainController:
         
         # 获取基础工作目录信息
         self.target_dir = CONFIG['sample_dir']
-        self.sample_name = os.path.basename(os.path.normpath(self.target_dir))
-        
+        self.sample_name = _sample_name_from_dir(self.target_dir)
+        self.viewer.title = f"{self.sample_name} — Spatial Explorer (Single Workspace)"
+
         self.current_atlas_labels = None
         self.current_cells_df = pd.DataFrame() 
         self.highlight_atlas = None
@@ -2021,9 +2034,9 @@ class MainController:
         layout.addSpacing(5)
 
     def setup_ui(self):
-        """三个右侧面板 + 底部脑区条：
+        """右侧面板 + 底部脑区条（默认显隐见 _apply_default_dock_layout）：
 
-          0. Region tree（左侧）—— ontology 树：过滤搜索 / 直接展开浏览、高亮、导出
+          0. Region tree        —— ontology 树：过滤搜索 / 直接展开浏览、高亮、导出
           1. Workspace          —— 视图切换、显示选项
           2. Density & Flags    —— 细胞密度热图、可疑细胞标记
           3. Video Export       —— 滑块扫一遍录成视频
@@ -2039,9 +2052,22 @@ class MainController:
         ontology_tree_ui.free_layer_controls_height(self.viewer)
         self._setup_region_tree_panel()
         self._setup_workspace_panel()
-        self._setup_density_flag_panel()
-        self._setup_video_panel()
+        density_dock = self._setup_density_flag_panel()
+        video_dock = self._setup_video_panel()
         self._setup_hover_bar()
+        self._apply_default_dock_layout([density_dock, video_dock, self.hover.dock])
+
+    def _apply_default_dock_layout(self, hidden_docks):
+        """打开时的默认布局：
+          左侧 —— napari 自己的 layer list + layer controls（原样上下叠）；
+          右侧 —— Region tree 和 Workspace 叠成标签页，Workspace 在前；
+          其余面板（Density & Flags、Video Export、底部脑区条）先关掉，
+          要用时从菜单 Window 里重新勾出来。"""
+        ontology_tree_ui.tabify(self.viewer, [self.region_tree_dock, self.workspace_dock],
+                                current=self.workspace_dock)
+        for dock in hidden_docks:
+            if dock is not None:
+                dock.hide()
 
     # ---------- 1. Workspace ----------
 
@@ -2109,9 +2135,9 @@ class MainController:
         hint.setWordWrap(True)
         layout.addWidget(hint)
 
-        self._add_panel(dock, "Workspace")
+        self.workspace_dock = self._add_panel(dock, "Workspace")
 
-    # ---------- 🌳 Region tree（左侧） ----------
+    # ---------- 🌳 Region tree（右侧，和 Workspace 叠成标签页） ----------
 
     def _setup_region_tree_panel(self):
         """左侧整列给脑区树，和 atlas_view 的 Region selection 同一套控件
@@ -2188,10 +2214,9 @@ class MainController:
         self.cb_region_present_only.toggled.connect(lambda _c: self._refresh_region_filter())
         tree.itemSelectionChanged.connect(self._on_region_tree_selection)
 
-        added = self.viewer.window.add_dock_widget(dock, area='left', name="Region tree")
+        added = self.viewer.window.add_dock_widget(dock, area='right', name="Region tree")
         ontology_tree_ui.set_dock_width(added, REGION_DOCK_START_WIDTH_PX)
-        controls_dock, _list_dock = ontology_tree_ui.napari_layer_docks(self.viewer)
-        ontology_tree_ui.tabify(self.viewer, [added, controls_dock], current=added)
+        self.region_tree_dock = added
         self._set_region_status("Nothing selected. Pick a region in the tree (Ctrl/Shift-click "
                                 "for several) or click one in the image.")
 
@@ -2269,7 +2294,7 @@ class MainController:
         self.lbl_flag_count.setStyleSheet("color: #888; font-size: 11px;")
         layout.addWidget(self.lbl_flag_count)
 
-        self._add_panel(dock, "Density & Flags")
+        return self._add_panel(dock, "Density & Flags")
 
     # ---------- 3. Video Export ----------
 
@@ -2310,7 +2335,7 @@ class MainController:
         layout.addLayout(h_vid_fps)
         self.btn_video = btn_video
 
-        self._add_panel(dock, "Video Export")
+        return self._add_panel(dock, "Video Export")
 
     # ---------- 底部脑区条 ----------
 
