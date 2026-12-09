@@ -982,7 +982,7 @@ class MainController:
                 coords = sub_df[['z', 'y', 'x']].values
                 colors = np.array([id_color_map[uid] for uid in sub_df['label_id']])
                 
-                is_vis = self.cell_visible.setdefault(cls_name, False)
+                is_vis = self.cell_visible.setdefault(cls_name, bool(CONFIG.get('cells_visible', True)))
                 
                 layer = self.viewer.add_points(
                     coords, name=f"Cell: {cls_name}", face_color=colors,
@@ -2055,13 +2055,14 @@ class MainController:
         density_dock = self._setup_density_flag_panel()
         video_dock = self._setup_video_panel()
         self._setup_hover_bar()
-        self._apply_default_dock_layout([density_dock, video_dock, self.hover.dock])
+        self._apply_default_dock_layout([density_dock, video_dock])
 
     def _apply_default_dock_layout(self, hidden_docks):
         """打开时的默认布局：
           左侧 —— napari 自己的 layer list + layer controls（原样上下叠）；
           右侧 —— Region tree 和 Workspace 叠成标签页，Workspace 在前；
-          其余面板（Density & Flags、Video Export、底部脑区条）先关掉，
+          底部 —— Region under cursor 脑区条，默认打开；
+          其余面板（Density & Flags、Video Export）先关掉，
           要用时从菜单 Window 里重新勾出来。"""
         ontology_tree_ui.tabify(self.viewer, [self.region_tree_dock, self.workspace_dock],
                                 current=self.workspace_dock)
@@ -2116,7 +2117,7 @@ class MainController:
         # 背景细胞 = warp 后落在图谱外的细胞（mapped_id=0）。它们分散在各个类别
         # 图层里，没法靠图层开关单独控制，所以保留这一个勾选框。
         self.cb_show_bg = QCheckBox("Show background cells (outside the atlas)")
-        self.cb_show_bg.setChecked(False)
+        self.cb_show_bg.setChecked(bool(CONFIG.get('show_background_cells', True)))
         self.cb_show_bg.stateChanged.connect(self.on_bg_toggle)
         layout.addWidget(self.cb_show_bg)
 

@@ -115,3 +115,7 @@ view_rotate_k: 0
 # reposition_plan: /home/fyu7/My_project/Registration_ants/atlas/mask/s18/s18_DeMBA5.reposition.json
 #
 #    写成空字符串 = 明确不要这一层（`reposition_plan: ""`）。
+
+# 9. 可选：开图时细胞点的默认显隐（之后都能在图层列表 / 面板上随时改）。
+# cells_visible: true           # 默认 true = 所有 'Cell: ...' 图层一打开就显示；false = 开图时全关
+# show_background_cells: true   # 默认 true = 背景细胞（落在图谱外，mapped_id=0）一起画；false = 不画
