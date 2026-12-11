@@ -779,8 +779,9 @@ def _tab_the_panels(viewer, left, right):
     ontology_tree_ui.tabify(viewer, right, current=right[0] if right else None)
 
 
-def _export_controls(on_export, button_text):
-    """The Export section: the button, and nothing else.
+def _export_controls(on_export, button_text, on_check=None):
+    """The Export section: a Check button (when on_check is given), the
+    Export button, and a one-line check verdict.
 
     It used to carry a scrolling report -- what was written, the warnings,
     and the ready-to-paste guide_regions block -- which made the export panel
@@ -788,15 +789,56 @@ def _export_controls(on_export, button_text):
     reach. All of it still goes to the TERMINAL (every caller prints the same
     string it used to show), where it can be scrolled back to and copied from
     after the fact instead of being trimmed to fit a dock.
+
+    on_check() runs mask/mask_qc.py on the keyframes as they are on the canvas
+    right now -- seconds, nothing written -- prints the full report and
+    returns the one-line verdict shown under the buttons. Export runs the
+    same check first (see _run_mask_check).
     """
     section = QWidget()
     layout = QVBoxLayout(section)
     layout.setContentsMargins(0, 0, 0, 0)
+    verdict = QLabel("")
+    verdict.setWordWrap(True)
+    if on_check is not None:
+        check_btn = QPushButton("Check mask (before export)")
+        check_btn.setToolTip("Keyframe checks: regions missing on an edited plane, outlines that do "
+                             "not interpolate, sparse keyframes at the brain's ends, stray strokes, "
+                             "a second editor on this sample. Nothing is written.")
+
+        def _check():
+            from PyQt5.QtWidgets import QApplication
+            verdict.setText("checking...")
+            QApplication.processEvents()
+            verdict.setText("Check: " + on_check())
+        check_btn.clicked.connect(_check)
+        layout.addWidget(check_btn)
     export_btn = QPushButton(button_text)
     export_btn.clicked.connect(on_export)
     layout.addWidget(export_btn)
+    layout.addWidget(verdict)
     layout.addWidget(QLabel("Report, warnings and the pasteable config\nblock go to the terminal."))
     return section
+
+
+# The config this window was opened with -- set by main(), read by the mask
+# check to spot a second editor open on the same sample.
+_CONFIG_PATH = None
+
+
+def _run_mask_check(planes, total_z, whole_plane, names, title):
+    """mask_qc on the given keyframe planes; prints the report, returns the
+    one-line verdict. Never raises: a failing check must not cost an export."""
+    from mask import mask_qc
+    try:
+        findings = mask_qc.check_keyframes(planes, total_z, whole_plane, names=names)
+        if _CONFIG_PATH is not None:
+            findings = mask_qc.editor_findings(_CONFIG_PATH) + findings
+        print(mask_qc.format_report(findings, title))
+        return mask_qc.summary_line(findings)
+    except Exception as exc:                      # noqa: BLE001 -- report, don't lose the session
+        print(f"Mask check failed: {exc!r}")
+        return f"check failed: {exc}"
 
 
 def _sample_banner(image_path, rows):
@@ -1032,7 +1074,7 @@ def _display_controls(layers):
     return section
 
 
-def _edited_planes_controls(viewer, paint_layer, scan, check):
+def _edited_planes_controls(viewer, paint_layer, scan, check, revert=None):
     """The Edited planes section: only the planes you changed, to jump between.
 
     A stack has hundreds of planes and a session touches a handful; scrolling
@@ -1133,6 +1175,30 @@ def _edited_planes_controls(viewer, paint_layer, scan, check):
     row.addWidget(next_btn)
     layout.addLayout(row)
     layout.addWidget(refresh_btn)
+    if revert is not None:
+        revert_status = QLabel("")
+        revert_status.setWordWrap(True)
+
+        def on_revert():
+            z = current_z()
+            changed = revert(z)
+            if not check(z):
+                edited.discard(z)
+            refill()
+            message = (f"Plane {z} is back to the registration ({changed} px) -- no longer "
+                       f"a keyframe. Ctrl+Z undoes it." if changed
+                       else f"Plane {z} already matches the registration.")
+            revert_status.setText(message)
+            print(message)
+
+        revert_btn = QPushButton("Revert plane to registration")
+        revert_btn.setToolTip(
+            "Discard every edit on the plane on screen, so it stops being a keyframe.\n"
+            "Erasing a plane does NOT do this: an empty plane is a keyframe that says\n"
+            "'nothing here', and every region shrinks to nothing around it.")
+        revert_btn.clicked.connect(lambda *_: on_revert())
+        layout.addWidget(revert_btn)
+        layout.addWidget(revert_status)
     layout.addWidget(QLabel(
         "The list updates when you leave a plane. After bulk edits (relabel,\n"
         "undo, erasing on other planes) press Refresh list."))
@@ -3108,7 +3174,23 @@ def _run_guide(args):
           "any plane where the shape changes a lot; at least 2 planes each),\n"
           "then click Export.\n" + guess_note)
 
+    def check():
+        """mask_qc on the painted planes (mode: guide -- per-label keyframes)."""
+        data = paint_layer.data
+        # Plane by plane: a whole-volume `data != 0` is a second multi-GB array.
+        zs = [z for z in range(data.shape[0]) if data[z].any()]
+        if atlas is not None:
+            names = {lab: [atlas.structures[sid]["name"] for sid in ids
+                           if sid in atlas.structures]
+                     for lab, ids in assignment.items()
+                     if ids and not set(ids) & set(PSEUDO_REGION_NAMES)}
+        else:
+            names = dict(args.region_labels or {})
+        return _run_mask_check({int(z): data[int(z)] for z in zs}, arr.shape[0], False, names,
+                               f"{_sample_name(args.image_path)}  [mode guide, {len(zs)} painted planes]")
+
     def export():
+        check()
         keyframes = sparse_keyframes_by_label(paint_layer.data)
         if not keyframes:
             # Still export the reposition work: fragments and guide regions are
@@ -3209,7 +3291,7 @@ def _run_guide(args):
         paint_layer=paint_layer)
 
     tools_dock = _add_tools_panel(viewer, [
-        ("Export", _export_controls(export, "Export Outline")),
+        ("Export", _export_controls(export, "Export Outline", on_check=check)),
         ("Relabel", _relabel_controls(viewer, paint_layer,
                                       on_change=_assignment_follows_relabel)),
         ("Erase", _erase_controls(viewer, paint_layer)),
@@ -3316,6 +3398,20 @@ def plane_keyframes(paint, baseline):
     changed = np.any(paint != baseline, axis=(1, 2))
     full = np.ones(paint.shape[1:], dtype=bool)
     return {int(z): (full, paint[int(z)]) for z in np.flatnonzero(changed)}
+
+
+def revert_plane(layer, baseline, z):
+    """Put plane z of a Labels layer back to the baseline, so plane_keyframes()
+    no longer counts it. Returns how many pixels changed.
+
+    Through data_setitem, not `layer.data[z] = ...`: that is what writes napari's
+    undo history, and this throws away hand-drawn work on one click.
+    """
+    ys, xs = np.nonzero(layer.data[z] != baseline[z])
+    if ys.size:
+        layer.data_setitem((np.full(ys.shape, z, dtype=ys.dtype), ys, xs),
+                           np.asarray(baseline[z][ys, xs], dtype=layer.data.dtype))
+    return int(ys.size)
 
 
 def recollapse_keeping_edits(paint, old_baseline, new_baseline):
@@ -4369,7 +4465,21 @@ def _run_labels(args):
 
     print(describe())
 
+    def check():
+        """mask_qc on the edited planes. mode: labels -- every edited plane is a
+        WHOLE-plane keyframe, so a region missing on it vanishes around it."""
+        # Same planes as plane_keyframes(), compared plane by plane: the whole-volume
+        # `paint != baseline` there is a second multi-GB array on the raw grid.
+        paint, base = paint_layer.data, state["baseline"]
+        keyframes = {z: paint[z] for z in range(paint.shape[0])
+                     if not np.array_equal(paint[z], base[z])}
+        return _run_mask_check(keyframes,
+                               sample_arr.shape[0], True, partition.region_names(structures),
+                               f"{_sample_name(args.image_path)}  [mode labels, "
+                               f"{len(keyframes)} edited planes = whole-plane keyframes]")
+
     def export():
+        check()
         planes = sorted(plane_keyframes(paint_layer.data, state["baseline"]))
         holes = fill_planes(fill_layer.data)
         if not planes and not holes:
@@ -4507,7 +4617,7 @@ def _run_labels(args):
         paint_layer=paint_layer)
 
     tools_dock = _add_tools_panel(viewer, [
-        ("Export", _export_controls(export, "Export Guide + Atlas")),
+        ("Export", _export_controls(export, "Export Guide + Atlas", on_check=check)),
         ("Relabel", _relabel_controls(
             viewer, paint_layer, on_change=lambda src, dst: print(
                 f"Bulk relabel {src} -> {dst} touched every plane it appears on -- each of "
@@ -4516,7 +4626,8 @@ def _run_labels(args):
         ("Edited planes", _edited_planes_controls(
             viewer, paint_layer,
             scan=lambda: sorted(plane_keyframes(paint_layer.data, state["baseline"])),
-            check=lambda z: bool(np.any(paint_layer.data[z] != state["baseline"][z])))),
+            check=lambda z: bool(np.any(paint_layer.data[z] != state["baseline"][z])),
+            revert=lambda z: revert_plane(paint_layer, state["baseline"], z))),
         ("Reposition", reposition_section),
         ("Display", _display_controls([paint_layer, fill_layer, reference, atlas_regions,
                                        reposition_state.fragments_layer])),
@@ -5407,6 +5518,10 @@ def run_selftests():
     selftest_regrid_nearest()
     with tempfile.TemporaryDirectory() as tmp:
         selftest_labels_sidecar_roundtrip(tmp)
+
+    # the pre-export mask check (Check button, and run before every export)
+    from mask import mask_qc
+    mask_qc.selftest()
     print("=== all selftests passed ===")
     print("(shared/atlas_reference.py --selftest / visualization/atlas_view.py --selftest cover atlas loading, "
           "ontology maths and the ortho-view geometry)")
@@ -5424,6 +5539,12 @@ def main():
         return run_selftests()
 
     cfg = _load_local_config(args_cli.config)
+    global _CONFIG_PATH
+    try:
+        _CONFIG_PATH = local_config.resolve_config_path("paint_mask", args_cli.config,
+                                                        _LEGACY_CONFIG_PATHS)
+    except Exception:                             # noqa: BLE001 -- only the duplicate-editor check needs it
+        _CONFIG_PATH = None
     # Both modes take the parsed config straight through. _run_guide used to
     # get a hand-listed SimpleNamespace instead (only to rename
     # existing_mask_path -> existing_mask), which meant every new config field
