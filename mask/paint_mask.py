@@ -24,8 +24,8 @@ only the running mode's section is read (flatten_config_sections).
     sparse guide to re-register with, and a dense one to re-open and carry
     on from. The partition is refined per region rather than at a fixed
     ontology depth: pick ANY node in the ontology tree -- at any depth --
-    and it lights up on the sample where the registration put it; split it
-    out and it gets its own brush label to be corrected under, without
+    and assign it to a brush label (guide mode's own panel): it takes that
+    label where the registration put it, to be corrected there, without
     touching how coarsely the cerebellum is described. Two more layers make
     that decidable: EVERY atlas region the registration produced, read-only
     and in visualization/atlas_view.py's own colours, and a hover bar along the
@@ -106,7 +106,7 @@ blob rather than something that needs a meaningful value on every plane.
     crosses over.
 
   A large, dedicated region panel: the ontology tree lives on its own side
-    of the window (right) rather than sharing a column with Relabel/Export
+    of the window (right) rather than sharing a column with the tools
     (left), because it is 2-12 levels deep and a tree squeezed into a
     fraction of a shared dock leaves most of it scrolled out of view. Under
     it, behind a draggable splitter, is what has been assigned so far --
@@ -116,7 +116,7 @@ blob rather than something that needs a meaningful value on every plane.
     is removed does not disappear, it stays listed as empty with a warning,
     because something is probably still painted with that number.
 
-  THE REGION PANEL OWNS THE RIGHT COLUMN, alone. Export / Relabel / Erase /
+  THE REGION PANEL OWNS THE RIGHT COLUMN, alone. Export / Erase /
     Display are one panel on the LEFT (_add_tools_panel), each a foldable
     section: click a header to open it, and it stays open while you use it.
     They were four tabbed docks; each is a handful of controls, so tabs meant
@@ -133,11 +133,6 @@ blob rather than something that needs a meaningful value on every plane.
     (_sample_banner). Both modes' windows are otherwise identical whichever
     brain is in them, and the only record of which one that was used to be
     the config, off in a terminal that had scrolled away.
-
-  A "Relabel" section: click-to-fill a single already-painted blob into
-    another label, or renumber one label across the whole volume. A bulk
-    renumber carries that label's ontology assignment with it, so the number
-    keeps meaning the same region.
 
   An "Erase" section: lasso a polygon around a mistake and everything inside
     it is erased on that plane, whatever label it carried -- rubbing a whole
@@ -749,7 +744,7 @@ def _tab_the_panels(viewer, left, right):
     napari stacks docks vertically, and stacking is only usable while there
     are two of them: three slivers each had to be dragged open (at the cost
     of the ones above it) before it could be used. Layer controls and the
-    tools panel (Export/Relabel/Erase/Display) are tabbed together --
+    tools panel (Export/Erase/Display) are tabbed together --
     whichever is in front gets the whole tab's height, and the other is one
     click away. The layer list is kept OUT of that tab group and left
     stacked below it instead: it is what you check after painting to see
@@ -885,8 +880,8 @@ def _sample_banner(image_path, rows):
 
 def _add_tools_panel(viewer, sections, name="Export & tools", area="left", open_first=True,
                      header=None):
-    """Export, Relabel, Erase and Display as COLLAPSIBLE SECTIONS of one dock,
-    on the LEFT, rather than four tab pages on the right.
+    """Export, Erase and Display as COLLAPSIBLE SECTIONS of one dock,
+    on the LEFT, rather than tab pages on the right.
 
     Two changes, one after the other, and both for the same reason -- these
     four are a handful of controls each, and the panel that matters is the
@@ -954,92 +949,6 @@ def _add_tools_panel(viewer, sections, name="Export & tools", area="left", open_
     return dock_widget
 
 
-def _relabel_controls(viewer, paint_layer, on_change=None):
-    """The Relabel section: "change what an already-painted region is
-    labelled".
-
-    Two operations, because "the label of this blob is wrong" splits into
-    two different jobs and only one of them is a bulk edit:
-
-      pick + fill: click a blob, it takes the target label. This is napari's
-        own FILL mode, exposed as a button because the tool is otherwise a
-        keyboard shortcut people do not find. n_edit_dimensions is pinned to
-        2 -- the fill spreads across x and y, i.e. the plane on screen, and
-        stops there. 3 would flood across z, which on a sparse keyframe
-        stack either does nothing (the planes are not connected) or --
-        once the interpolated resume of a previous export is loaded --
-        silently eats neighbouring planes.
-
-      relabel all: renumber every voxel of one label at once, for when a
-        whole region was drawn under the wrong number.
-
-    on_change is called after a bulk relabel so the caller can refresh
-    anything keyed on label numbers (the guide mode's assignment panel).
-    """
-    from_spin, to_spin = QSpinBox(), QSpinBox()
-    for spin in (from_spin, to_spin):
-        spin.setRange(0, MAX_LABEL)
-    from_spin.setValue(1)
-    to_spin.setValue(2)
-
-    note = QLabel("Change the label of an already-painted region")
-    status = QLabel("")
-    status.setWordWrap(True)
-    # Hidden until it has something to say: four sections share one column
-    # now, so a message box that reserves its height while empty costs every
-    # section below it (see _add_tools_panel).
-    status_box = ontology_tree_ui.scrollable(status, 60)
-    status_box.setVisible(False)
-
-    def say(text):
-        status.setText(text)
-        status_box.setVisible(bool(text))
-
-    def start_fill():
-        # selected_label is what FILL paints with, so set it from `to`.
-        # 2 = the fill spans x and y, the plane on screen. 1 would span only
-        # the last displayed axis, filling a single row of pixels.
-        paint_layer.n_edit_dimensions = 2
-        paint_layer.selected_label = int(to_spin.value())
-        paint_layer.mode = "fill"
-        say(f"Fill mode: click any blob and it becomes label {int(to_spin.value())}. "
-            "(switch back to the paint brush before drawing again)")
-
-    def relabel_all():
-        src, dst = int(from_spin.value()), int(to_spin.value())
-        if src == dst:
-            say("from and to are the same -- nothing to change.")
-            return
-        n = relabel_volume(paint_layer.data, src, dst)
-        paint_layer.refresh()
-        if on_change is not None:
-            on_change(src, dst)
-        say(f"label {src} -> {dst}: {n} voxels changed."
-            + ("" if n else " (nothing was ever painted with that label)"))
-
-    fill_btn = QPushButton("Click-to-fill one blob")
-    fill_btn.clicked.connect(start_fill)
-    all_btn = QPushButton("Relabel the whole label")
-    all_btn.clicked.connect(relabel_all)
-
-    row = QWidget()
-    row_layout = QHBoxLayout(row)
-    row_layout.addWidget(QLabel("from"))
-    row_layout.addWidget(from_spin)
-    row_layout.addWidget(QLabel("to"))
-    row_layout.addWidget(to_spin)
-
-    section = QWidget()
-    layout = QVBoxLayout(section)
-    layout.setContentsMargins(0, 0, 0, 0)
-    layout.addWidget(note)
-    layout.addWidget(row)
-    layout.addWidget(fill_btn)
-    layout.addWidget(all_btn)
-    layout.addWidget(status_box)
-    return section
-
-
 def _display_controls(layers):
     """The Display section: a fill/outline switch for the region layers.
 
@@ -1086,7 +995,7 @@ def _edited_planes_controls(viewer, paint_layer, scan, check, revert=None):
     raw-grid volume is slow, so the cheap path is used while painting: the
     plane you just scrolled AWAY from is the only one a brush stroke could
     have changed, so that single plane is re-checked on every plane change.
-    Bulk operations (relabel, polygon erase across planes, undo) can touch
+    Bulk operations (polygon erase across planes, undo) can touch
     other planes -- press Refresh after those.
 
     What "edited" means is the caller's: guide mode = anything painted on the
@@ -1200,8 +1109,8 @@ def _edited_planes_controls(viewer, paint_layer, scan, check, revert=None):
         layout.addWidget(revert_btn)
         layout.addWidget(revert_status)
     layout.addWidget(QLabel(
-        "The list updates when you leave a plane. After bulk edits (relabel,\n"
-        "undo, erasing on other planes) press Refresh list."))
+        "The list updates when you leave a plane. After bulk edits (undo,\n"
+        "erasing on other planes) press Refresh list."))
     refill()
     section.refresh = refresh
     return section
@@ -1238,7 +1147,7 @@ def _erase_controls(viewer, paint_layer):
     status = QLabel("")
     status.setWordWrap(True)
     status_box = ontology_tree_ui.scrollable(status, 80)
-    status_box.setVisible(False)          # same as Relabel's: no blank strip
+    status_box.setVisible(False)          # no blank strip while empty
 
     def say(text):
         status.setText(text)
@@ -1607,7 +1516,7 @@ def _reposition_controls(viewer, image_arr, voxel_size_um, scale=None, resume=No
     label_spin = QSpinBox()
     label_spin.setRange(1, _REPOSITION_CUT_LABEL - 1)
     # Named for the same reason the sliders are: the tools dock holds several
-    # spin boxes (Relabel has its own), and findChild() would hand a test
+    # spin boxes (the label panel has its own), and findChild() would hand a test
     # whichever came first.
     label_spin.setObjectName("reposition_fragment")
     label_layout.addWidget(label_spin)
@@ -2518,7 +2427,7 @@ def write_guide_sidecars(output_path, image_path, result, region_labels, total_z
     picked in the GUI's ontology tree) and `regions` (the names, always).
     Feed the IDS to mask.guide_regions.atlas_ids: they are matched exactly,
     descendants included, so the region registration pairs against is the one
-    that was highlighted while painting. The names are for reading -- as
+    that was picked while painting. The names are for reading -- as
     mask.guide_regions.atlas_names they would be matched as case-insensitive
     substrings, which can pull in unrelated structures ("Cerebellum" also
     matches "cerebellum related fiber tracts").
@@ -2699,24 +2608,6 @@ def load_guide_resume(existing_path, expected_shape):
     )
 
 
-def relabel_volume(volume, from_label, to_label):
-    """Renumber one brush label across a whole painted volume, in place.
-
-    Returns the number of voxels changed. Separate from the GUI so the
-    selftests can pin the semantics: it is a pure renumber, so pointing two
-    labels at the same number MERGES them rather than erroring -- the
-    keyframe bookkeeping downstream is per-label, and a merge is a thing you
-    might actually want (two halves of one region drawn separately).
-    """
-    if not (0 <= to_label <= MAX_LABEL):
-        raise ValueError(f"to_label must be within 0..{MAX_LABEL} (the export is uint8), "
-                         f"got {to_label}")
-    hit = volume == from_label
-    n = int(np.count_nonzero(hit))
-    volume[hit] = to_label
-    return n
-
-
 def _region_legend(region_labels):
     """The label -> region-name mapping, shown in the side panel so the
     brush number you're about to paint with is never a guess. Only used when
@@ -2783,7 +2674,9 @@ def _seed_assignment(region_labels, region_ids, structures, damage_labels=(), fi
     return assignment, unresolved
 
 
-def _add_ontology_picker(viewer, atlas, paint_layer, assignment):
+def _add_ontology_picker(viewer, atlas, paint_layer, assignment, *, max_label=MAX_LABEL,
+                         pseudo_regions=(DAMAGE_ID, FILL_ID), one_label_per_region=False, intro=None,
+                         on_changed=None, region_note=None):
     """The ontology tree + label-assignment panel, as its own DEDICATED dock
     on the SAMPLE viewer's RIGHT side.
 
@@ -2796,7 +2689,7 @@ def _add_ontology_picker(viewer, atlas, paint_layer, assignment):
     highlight_mask / _open_atlas_window, both now in visualization/atlas_view.py /
     shared/atlas_reference.py); it just assigns now.
 
-    A dedicated dock of its own, not squeezed in with Relabel/Export: the
+    A dedicated dock of its own, not squeezed in with Erase/Export: the
     ontology sits 2-12 levels deep, so a tree squeezed into a fraction of a
     shared column leaves most of it scrolled out of view. It has the right
     column to itself; the tool sections fold up on the left (see
@@ -2817,6 +2710,14 @@ def _add_ontology_picker(viewer, atlas, paint_layer, assignment):
     live state the export reads, so there is no separate "apply" step to
     forget. A label whose last region is removed stays in it as an EMPTY
     entry, on purpose: see empty_assignment_labels.
+
+    Both modes use this panel, so adding and removing labels works the same in
+    each. The keywords are what mode: labels needs on top: on_changed() after
+    an edit (it recollapses the registration under the new labels),
+    region_note(ids) -> extra text about the picked regions,
+    one_label_per_region because a collapse can send a region to one label
+    only, and pseudo_regions without FILL_ID (missing tissue is the button
+    below the panel there).
     """
     # objectNames so these are addressable from outside the closure -- napari
     # contributes its own QSpinBox/QLineEdit widgets to the same window, so
@@ -2859,12 +2760,13 @@ def _add_ontology_picker(viewer, atlas, paint_layer, assignment):
                             "Paint roughly where the tissue used to be; before registration the "
                             "dark voxels there are filled in from the surrounding tissue, so the "
                             "atlas region that belongs there lands in the hole.")
-    tree.insertTopLevelItem(0, fill_item)
-    tree.insertTopLevelItem(0, damage_item)
+    for pseudo_id, item in ((FILL_ID, fill_item), (DAMAGE_ID, damage_item)):
+        if pseudo_id in pseudo_regions:
+            tree.insertTopLevelItem(0, item)
 
     label_spin = QSpinBox()
     label_spin.setObjectName("ontology_brush_label")
-    label_spin.setRange(1, MAX_LABEL)
+    label_spin.setRange(1, max_label)
     add_btn = QPushButton("Assign to label")
     add_btn.setObjectName("ontology_assign")
     remove_btn = QPushButton("Remove from label")
@@ -2898,6 +2800,14 @@ def _add_ontology_picker(viewer, atlas, paint_layer, assignment):
         if search.text().strip():
             tree.expandAll()
 
+    def note_for(ids):
+        return region_note(list(ids)) if region_note is not None else ""
+
+    def changed():
+        refresh_assignment()
+        if on_changed is not None:
+            on_changed()
+
     def on_select():
         sid = selected_id()
         if sid is None:
@@ -2916,7 +2826,8 @@ def _add_ontology_picker(viewer, atlas, paint_layer, assignment):
         voxels = atlas.node_voxels.get(sid, 0)
         if voxels:
             picker_status.setText(
-                f"{info['name']} [{sid}]: {voxels:,} voxels including descendants.")
+                f"{info['name']} [{sid}]: {voxels:,} voxels including descendants."
+                + note_for([sid]))
         else:
             picker_status.setText(
                 f"{info['name']} [{sid}] has no voxels in this annotation and cannot be "
@@ -2948,12 +2859,20 @@ def _add_ontology_picker(viewer, atlas, paint_layer, assignment):
                 f"{atlas.structures[sid]['name']} has no voxels in this annotation -- "
                 f"refusing to assign it.")
             return
+        other = next((lab for lab, ids in assignment.items() if sid in ids and lab != label), None)
+        if one_label_per_region and other is not None and sid not in PSEUDO_REGION_NAMES:
+            picker_status.setText(
+                f"{atlas.structures[sid]['name']} is already on label {other} -- remove it "
+                f"there first.")
+            return
         entries = assignment.setdefault(label, [])
-        if sid not in entries:
+        added = sid not in entries
+        if added:
             entries.append(sid)
         paint_layer.selected_label = label     # so the brush is already right for painting
         viewer.layers.selection = {paint_layer}
-        refresh_assignment()
+        if added:
+            changed()
 
     def on_remove():
         sid = selected_id()
@@ -2963,7 +2882,7 @@ def _add_ontology_picker(viewer, atlas, paint_layer, assignment):
             # what the brush is painting with, and losing it silently is the
             # failure empty_assignment_labels exists to make visible.
             assignment[label].remove(sid)
-        refresh_assignment()
+            changed()
 
     def drop_selected():
         """Remove whatever is selected in the LOWER tree.
@@ -2995,7 +2914,10 @@ def _add_ontology_picker(viewer, atlas, paint_layer, assignment):
             elif sid in ids:
                 ids.remove(sid)
                 dropped += 1
-        refresh_assignment()
+        if dropped:
+            changed()
+        else:
+            refresh_assignment()
         parts = []
         if dropped:
             parts.append(f"removed {dropped} region(s) from the assignment")
@@ -3012,6 +2934,14 @@ def _add_ontology_picker(viewer, atlas, paint_layer, assignment):
             return
         label_spin.setValue(int(label))
         paint_layer.selected_label = int(label)
+        # The brush only paints into the ACTIVE layer, which may be another one
+        # (missing tissue, fragments) by now.
+        viewer.layers.selection = {paint_layer}
+        sid = picked[0].data(1, Qt.UserRole)
+        ids = [sid] if sid is not None else assignment.get(label, [])
+        ids = [i for i in ids if i not in PSEUDO_REGION_NAMES]
+        if region_note is not None and ids:
+            picker_status.setText(f"Brush is now label {label}." + note_for(ids))
 
     def refresh_assignment():
         assign_tree.clear()
@@ -3054,9 +2984,10 @@ def _add_ontology_picker(viewer, atlas, paint_layer, assignment):
     upper = QWidget()
     upper_layout = QVBoxLayout(upper)
     upper_layout.setContentsMargins(0, 0, 0, 0)
-    upper_layout.addWidget(QLabel("Atlas ontology -- selecting a node assigns it to the brush "
-                                  "label below. The atlas itself is not shown here; run "
-                                  "visualization/atlas_view.py to look at it."))
+    upper_layout.addWidget(QLabel(
+        intro or "Atlas ontology -- selecting a node assigns it to the brush "
+                 "label below. The atlas itself is not shown here; run "
+                 "visualization/atlas_view.py to look at it."))
     upper_layout.addWidget(search)
     upper_layout.addWidget(hide_empty)
     upper_layout.addWidget(tree, 1)      # the stretch: spare height is the tree's
@@ -3104,7 +3035,70 @@ def _add_ontology_picker(viewer, atlas, paint_layer, assignment):
 
     refresh_filter()
     refresh_assignment()
-    return SimpleNamespace(refresh_assignment=refresh_assignment, dock=dock_widget)
+    return SimpleNamespace(refresh_assignment=refresh_assignment, dock=dock_widget,
+                           say=picker_status.setText, assign_tree=assign_tree,
+                           lower_layout=lower_layout)
+
+
+def _add_fill_button(viewer, fill_layer, picker):
+    """The missing-tissue button, under the label panel in both modes."""
+    # A hole where tissue is MISSING has no atlas region to assign -- it is
+    # filled in before registration and folded into whichever guide region
+    # borders it (see FILL_ID), and is painted on a layer of its own.
+    fill_btn = QPushButton("Missing tissue: start a NEW defect")
+    fill_btn.setObjectName("partition_fill")
+
+    def paint_fill():
+        # So that clicking the same label row again counts as a new selection.
+        picker.assign_tree.clearSelection()
+        picker.assign_tree.setCurrentItem(None)
+        planes = fill_planes(fill_layer.data)
+        used = sorted({int(v) for z in planes for v in np.unique(fill_layer.data[z]) if v})
+        defect = (max(used) + 1) if used else 1
+        if defect >= MAX_LABEL:
+            picker.say(f"Already {len(used)} defects up to {max(used)} -- no free number left.")
+            return
+        fill_layer.visible = True
+        fill_layer.selected_label = defect
+        fill_layer.mode = "paint"
+        viewer.layers.selection = {fill_layer}
+        picker.say(
+            f"Brush is now missing-tissue DEFECT {defect} on its own layer"
+            f"{' (existing: ' + ', '.join(map(str, used)) + ')' if used else ''}.\n"
+            f"Paint the hole roughly where the lost tissue was, on its FIRST and LAST plane "
+            f"and wherever its shape changes. Each defect interpolates only between its own "
+            f"planes, so separate holes never merge. To add planes to an existing defect, "
+            f"set the layer's label number back to it. Select a brush label row to go back "
+            f"to painting regions.")
+
+    fill_btn.clicked.connect(paint_fill)
+    picker.lower_layout.addWidget(fill_btn)
+
+
+def split_guide_fill(resume, keyframes_path):
+    """Take the missing tissue back out of a resumed guide, in place: the
+    export pasted it over the regions as FILL_LABEL. Returns {z: 2D uint8} for
+    the missing-tissue layer.
+
+    The .npz next to the guide has the defects as drawn, plus the region
+    planes they covered. Without it, all holes come back as one defect."""
+    shape = resume.prefill.shape
+    planes = load_fill_keyframes(keyframes_path, shape)
+    covered = load_fill_keyframes(keyframes_path, shape, "covered")
+    if FILL_LABEL in resume.fill_labels:
+        for z in resume.slices_by_label.pop(FILL_LABEL, []):
+            hole = resume.prefill[z] == FILL_LABEL
+            resume.prefill[z][hole] = 0
+            if z not in planes and hole.any():
+                planes[z] = hole.astype(np.uint8)
+        resume.fill_labels = [lab for lab in resume.fill_labels if lab != FILL_LABEL]
+    for z, plane in covered.items():
+        # Only what the sidecar still lists as hand-drawn there, so a label
+        # taken out of it on purpose stays out.
+        for label in (lab for lab, zs in resume.slices_by_label.items() if z in zs):
+            hit = (plane == label) & (resume.prefill[z] == 0)
+            resume.prefill[z][hit] = label
+    return planes
 
 
 def _run_guide(args):
@@ -3113,7 +3107,11 @@ def _run_guide(args):
 
     prefill = np.zeros(arr.shape, dtype=np.uint8)
     resume = load_guide_resume(args.existing_mask_path, arr.shape) if args.existing_mask_path else None
+    fill_init = np.zeros(arr.shape, dtype=np.uint8)
     if resume is not None:
+        for z, plane in split_guide_fill(
+                resume, _fill_keyframes_path(args.existing_mask_path)).items():
+            fill_init[z] = plane
         prefill = resume.prefill
         planes = sum(len(p) for p in resume.slices_by_label.values())
         print(f"[resume] restored {planes} hand-drawn planes from {resume.sidecar.name} "
@@ -3136,6 +3134,12 @@ def _run_guide(args):
     viewer, paint_layer = _launch_viewer(
         arr, prefill, scale=display_scale_from_voxel_size(args.voxel_size_um),
         image_path=args.image_path)
+    # Missing tissue, one label per defect (see FILL_LAYER_NAME), as in mode: labels.
+    scale = display_scale_from_voxel_size(args.voxel_size_um)
+    fill_layer = viewer.add_labels(fill_init, name=FILL_LAYER_NAME, opacity=0.7,
+                                   **({"scale": scale} if scale is not None else {}))
+    _widen_brush_size_slider(fill_layer)
+    del fill_init
 
     # The atlas ontology is loaded here only to populate the region-assignment
     # tree and check which structures this annotation actually has voxels
@@ -3160,7 +3164,10 @@ def _run_guide(args):
             print(f"WARNING: region_labels label {label}: {name!r} matches "
                   f"{'several' if n else 'no'} structures in the ontology ({n}), so it was not "
                   f"resolved to an id; pick it again in the tree.")
-        picker = _add_ontology_picker(viewer, atlas, paint_layer, assignment)
+        # max_label stops short of FILL_LABEL, which missing tissue exports as.
+        picker = _add_ontology_picker(viewer, atlas, paint_layer, assignment,
+                                      max_label=FILL_LABEL - 1)
+        _add_fill_button(viewer, fill_layer, picker)
 
     guess_note = "Pre-filled with the existing mask -- adjust/redraw as needed.\n" if args.existing_mask_path else ""
     header = ("Pick a region in the ontology tree on the left, set a brush label, click\n"
@@ -3192,7 +3199,8 @@ def _run_guide(args):
     def export():
         check()
         keyframes = sparse_keyframes_by_label(paint_layer.data)
-        if not keyframes:
+        holes = fill_planes(fill_layer.data)
+        if not keyframes and not holes:
             # Still export the reposition work: fragments and guide regions are
             # independent artifacts of the same session, and a sample opened
             # only to close a crack would otherwise lose its plan to a check
@@ -3207,7 +3215,27 @@ def _run_guide(args):
 
         n_planes = sum(len(planes) for planes in keyframes.values())
         print(f"Exporting... ({len(keyframes)} labels, {n_planes} painted planes)")
-        result = interpolate_labels_separately(keyframes, arr.shape)
+        result = interpolate_labels_separately(keyframes, arr.shape) if keyframes else \
+            SimpleNamespace(volume=np.zeros(arr.shape, dtype=np.uint8), slices_by_label={},
+                            voxels_by_label={}, overlap_pairs={}, n_contested=0)
+        if FILL_LABEL in keyframes:
+            print(f"WARNING: label {FILL_LABEL} is painted in the regions layer -- it is "
+                  f"exported as missing tissue. Paint that on '{FILL_LAYER_NAME}' instead.")
+        # Over the regions, as label FILL_LABEL -- same as mode: labels. The
+        # region planes a hole covers are kept aside for the next resume.
+        fill_result = interpolate_fill_defects(fill_layer.data) if holes else None
+        covered = {}
+        if fill_result is not None:
+            paste_fill(result.volume, fill_result, FILL_LABEL)
+            for z in sorted({z for planes in keyframes.values() for z in planes}):
+                plane = paint_layer.data[z]
+                if np.any((result.volume[z] == FILL_LABEL) & (plane != 0)):
+                    covered[int(z)] = np.asarray(plane, dtype=np.uint8)
+            result.slices_by_label = dict(result.slices_by_label)
+            result.slices_by_label[FILL_LABEL] = sorted(
+                set(result.slices_by_label.get(FILL_LABEL, [])) | set(holes))
+            result.voxels_by_label = {lab: int(np.count_nonzero(result.volume == lab))
+                                      for lab in result.slices_by_label}
 
         # The GUI assignment is authoritative when an atlas is loaded (it is
         # what was actually looked at); the config's region_labels are the
@@ -3229,10 +3257,14 @@ def _run_guide(args):
             region_ids, region_labels, atlas_info = dict(args.region_ids), args.region_labels, None
             damage_labels = list(args.damage_labels)
             fill_labels = list(args.fill_labels)
+        if FILL_LABEL in result.slices_by_label and FILL_LABEL not in fill_labels:
+            fill_labels = sorted(fill_labels + [FILL_LABEL])
 
         out_sitk = sitk.GetImageFromArray(result.volume)
         out_sitk.CopyInformation(base_sitk)      # keeps the source's (1,1,1) -- see module docstring
         sitk.WriteImage(out_sitk, args.output_path)
+        fill_keyframes_path = save_fill_keyframes(_fill_keyframes_path(args.output_path),
+                                                  fill_layer.data, covered)
         regions_path, slices_path = write_guide_sidecars(
             args.output_path, args.image_path, result, region_labels,
             arr.shape[0], spacing_xyz=base_sitk.GetSpacing(),
@@ -3252,13 +3284,25 @@ def _run_guide(args):
         # the stack, so the two have to describe the same painting session.
         reposition_paths = _export_reposition(reposition_state, args.output_path)
         lines = [f"Wrote {args.output_path}", f"Wrote {regions_path}", f"Wrote {slices_path}"]
+        if fill_keyframes_path is not None:
+            lines.append(f"Wrote {fill_keyframes_path}   (missing-tissue defects, hand-drawn planes)")
         lines += [f"Wrote {path}" for path in reposition_paths]
         for label in sorted(result.slices_by_label):
             lines.append(
                 f"  label {label} ({_label_name(label, display_labels)}): "
                 f"{len(result.slices_by_label[label])} painted planes "
                 f"{result.slices_by_label[label]} -> {result.voxels_by_label[label]} voxels")
-        lines += [f"WARNING: {w}" for w in guide_export_warnings(result, display_labels)]
+        regions_only, names = result, display_labels
+        if fill_result is not None:
+            for defect, zs in fill_result.slices_by_defect.items():
+                lines.append(f"    missing-tissue defect {defect}: planes {zs} -> "
+                             f"{fill_result.voxels_by_defect[defect]} voxels")
+            lines += [f"WARNING: {w}" for w in fill_export_warnings(fill_result)]
+            # "Only one plane" is per defect (above), not for their union.
+            regions_only = SimpleNamespace(**dict(vars(result), slices_by_label={
+                lab: zs for lab, zs in result.slices_by_label.items() if lab != FILL_LABEL}))
+            names = {lab: n for lab, n in display_labels.items() if lab != FILL_LABEL}
+        lines += [f"WARNING: {w}" for w in guide_export_warnings(regions_only, names)]
         if region_ids or damage_labels or fill_labels:
             lines += ["", "Paste this into the pipeline config:", "",
                       guide_regions_yaml_snippet(
@@ -3268,22 +3312,6 @@ def _run_guide(args):
 
         print("\n".join(lines))
 
-    # A bulk relabel has to carry the region assignment with it, or the label
-    # keeps its voxels and loses its meaning -- the exact thing the ontology
-    # picker exists to prevent. Merging onto a label that already has a region
-    # keeps the destination's, since that is the one the user just pointed at.
-    # An EMPTY entry travels too (`is not None`, not truthiness): the reminder
-    # that a label lost its regions belongs to whichever number now carries
-    # those voxels.
-    def _assignment_follows_relabel(src, dst):
-        if assignment is None:
-            return
-        ids = assignment.pop(src, None)
-        if ids is not None and dst not in assignment:
-            assignment[dst] = ids
-        if picker is not None:
-            picker.refresh_assignment()
-
     reposition_section, reposition_state = _reposition_controls(
         viewer, arr, args.voxel_size_um,
         scale=display_scale_from_voxel_size(args.voxel_size_um),
@@ -3292,15 +3320,13 @@ def _run_guide(args):
 
     tools_dock = _add_tools_panel(viewer, [
         ("Export", _export_controls(export, "Export Outline", on_check=check)),
-        ("Relabel", _relabel_controls(viewer, paint_layer,
-                                      on_change=_assignment_follows_relabel)),
         ("Erase", _erase_controls(viewer, paint_layer)),
         ("Edited planes", _edited_planes_controls(
             viewer, paint_layer,
             scan=lambda: np.flatnonzero(np.any(paint_layer.data != 0, axis=(1, 2))),
             check=lambda z: bool(np.any(paint_layer.data[z] != 0)))),
         ("Reposition", reposition_section),
-        ("Display", _display_controls([paint_layer, reposition_state.fragments_layer])),
+        ("Display", _display_controls([paint_layer, fill_layer, reposition_state.fragments_layer])),
     ], name="Export & tools",
        header=_sample_banner(args.image_path, [
            ("image", args.image_path),
@@ -3361,7 +3387,7 @@ def _run_guide(args):
 #      NEVER move is labels_path: it stays the registration's own output, the
 #      true baseline every session re-derives from.
 #
-# FIVE LAYERS, bottom to top, and only one of them is editable:
+# THE LAYERS, bottom to top:
 #
 #   sample                          the raw stack, grayscale
 #   atlas regions (all, read-only)  every region the registration produced, in
@@ -3377,7 +3403,7 @@ def _run_guide(args):
 #   registration as-is (read-only)  the baseline collapse, to compare a keyframe
 #                                   against once interpolation has overwritten
 #                                   the planes between two of them
-#   selected region (atlas pick)    what the ontology tree currently points at
+#   missing tissue                  holes, one label per defect (editable)
 #
 # The three reference layers live on the REGISTRATION's grid with their own
 # napari scale, not regridded onto the raw stack: both grids share physical
@@ -3575,9 +3601,12 @@ def fill_export_warnings(fill_result):
     return warnings
 
 
-def save_fill_keyframes(path, fill_data):
+def save_fill_keyframes(path, fill_data, covered=None):
     """The hand-drawn defect planes only (never the interpolation), so a
-    resume restores exactly what was drawn -- same rule as the regions."""
+    resume restores exactly what was drawn -- same rule as the regions.
+
+    covered: {z: 2D uint8} region planes the fill was pasted over (guide mode,
+    whose one exported volume would otherwise lose what was under the hole)."""
     planes = fill_planes(fill_data)
     path = Path(path)
     if not planes:
@@ -3586,12 +3615,16 @@ def save_fill_keyframes(path, fill_data):
         return None
     np.savez_compressed(path, z=np.array(planes, dtype=np.int64),
                         planes=np.stack([np.asarray(fill_data[z], dtype=np.uint8) for z in planes]),
-                        shape=np.array(np.shape(fill_data), dtype=np.int64))
+                        shape=np.array(np.shape(fill_data), dtype=np.int64),
+                        **({"covered_z": np.array(sorted(covered), dtype=np.int64),
+                            "covered_planes": np.stack([covered[z] for z in sorted(covered)])}
+                           if covered else {}))
     return path
 
 
-def load_fill_keyframes(path, expected_shape):
-    """{z: 2D uint8} from save_fill_keyframes, or {} if there is none."""
+def load_fill_keyframes(path, expected_shape, which="fill"):
+    """{z: 2D uint8} from save_fill_keyframes, or {} if there is none.
+    which="covered" reads the region planes saved alongside instead."""
     path = Path(path)
     if not path.exists():
         return {}
@@ -3601,7 +3634,10 @@ def load_fill_keyframes(path, expected_shape):
             print(f"WARNING: {path.name} was drawn on a {saved} stack, this one is "
                   f"{tuple(expected_shape)} -- not restoring the missing-tissue defects.")
             return {}
-        return {int(z): plane for z, plane in zip(data["z"], data["planes"])}
+        z_key, planes_key = ("z", "planes") if which == "fill" else ("covered_z", "covered_planes")
+        if z_key not in data:
+            return {}
+        return {int(z): plane for z, plane in zip(data[z_key], data[planes_key])}
 
 
 def labels_export_warnings(result, partition, structures, own_voxels, total_z,
@@ -3619,7 +3655,7 @@ def labels_export_warnings(result, partition, structures, own_voxels, total_z,
             f"{result.slices_by_label[label]}, but every one of its atlas regions has been "
             f"split out into a child label, so its atlas outline is EMPTY. The pipeline "
             f"aborts the whole run on that (_build_guide_regions_from_labels raises). "
-            f"Repaint those voxels with the child labels, or merge the children back.")
+            f"Repaint those voxels with the child labels, or remove the child regions.")
 
     if node_voxels is not None and voxel_mm3:
         for label in sorted(painted):
@@ -3637,7 +3673,7 @@ def labels_export_warnings(result, partition, structures, own_voxels, total_z,
     if total_z and n > total_z / 2:
         warnings.append(
             f"{n} of {total_z} planes count as hand-drawn. That is most of the volume, which "
-            f"usually means a bulk edit (Relabel the whole label) touched planes you never "
+            f"usually means a bulk edit touched planes you never "
             f"looked at -- every one of them is now a keyframe. Check the plane list above.")
     return warnings
 
@@ -3649,7 +3685,7 @@ def _labels_sidecar_path(dense_path):
 
 def write_labels_sidecar(dense_output_path, guide_output_path, labels_path, result,
                          partition, structures, total_z, grids=None, fill_defects=None,
-                         fill_keyframes_path=None):
+                         fill_keyframes_path=None, damage_labels=()):
     """<atlas_output>.keyframes.json -- what makes the dense volume safely
     re-openable.
 
@@ -3659,9 +3695,9 @@ def write_labels_sidecar(dense_output_path, guide_output_path, labels_path, resu
     compound every round. load_labels_resume reads the baseline back from
     here and overlays only these planes.
 
-    The partition is stored with its parent links so a split-out region can
-    be merged back after a resume -- the nesting is what atlas_exclude_ids is derived
-    from, and losing it would silently drop those subtractions.
+    The partition is stored with its parent links, if it has any (the label
+    panel makes none; older sessions did). Nothing depends on them:
+    atlas_exclude_ids comes from the ontology nesting of region_ids.
     """
     path = _labels_sidecar_path(dense_output_path)
     path.write_text(json.dumps({
@@ -3675,6 +3711,8 @@ def write_labels_sidecar(dense_output_path, guide_output_path, labels_path, resu
         "total_z": int(total_z),
         "region_ids": {str(g.label): list(g.ids) for g in partition},
         "region_names": {str(g.label): g.name for g in partition},
+        # Labels assigned to "exclude": no ontology id, so not in region_ids.
+        "damage_labels": sorted(int(v) for v in damage_labels),
         "parents": {str(g.label): g.parent.label for g in partition if g.parent is not None},
         "atlas_exclude_ids": {str(k): v for k, v in partition.atlas_exclude_ids(structures).items()},
         # Both grids, because the volumes here are on the raw stack's while
@@ -3724,6 +3762,7 @@ def load_labels_resume(dense_path, structures, expected_shape):
         hand_drawn_slices=sorted(planes),
         planes={int(z): arr[int(z)].astype(np.uint8) for z in planes},
         baseline_labels_path=meta.get("baseline_labels_path"),
+        damage_labels=sorted(int(v) for v in meta.get("damage_labels") or []),
         # The guide this dense file was exported alongside -- i.e. the stem
         # last round's reposition plan was written next to, which a new
         # output_path would otherwise leave behind (load_reposition_resume).
@@ -3802,351 +3841,6 @@ def _seed_partition(args, structures, resume):
         "(the sidecar any guide export writes), or list region_ids in the config.")
 
 
-def _add_partition_panel(viewer, paint_layer, partition, structures, node_voxels,
-                         own_voxels, voxel_mm3, min_mm3, on_partition_changed,
-                         on_highlight=None, fill_layer=None):
-    """The partition panel: the ontology tree on top, the brush labels below.
-
-    Guide mode's tree ASSIGNS a region to a free brush number. This one
-    REFINES a mapping that already exists (it came from the registration):
-    picking a node splits exactly that node out into its own brush label,
-    leaving the group it came out of as the residual. Depth is per-group on
-    purpose -- see label_partition's docstring for the measured reason a
-    uniform ontology depth is not usable on CCFv3.
-
-    Why a tree rather than the "Expand one level" button this replaces:
-    expanding is only the operation you want when the level you want is the
-    NEXT one. It never is. `Field CA1` sits five levels under Cerebral
-    cortex, so reaching it meant four rounds of expanding, ~40 groups nobody
-    asked for -- each of which recollapses the whole paint layer and has to
-    be merged back one at a time -- and no way at all to say "just this one
-    region". The tree says it in one click, at any depth, and can also pick
-    a region the seed partition never covered.
-
-    Selecting a node HIGHLIGHTS it in the viewer before anything is changed
-    (on_highlight is handed the ids and answers with how many voxels of them
-    the registration result actually holds), because "which region is that,
-    and did the registration even put it in this sample" is the question you
-    have before deciding to split it out -- and the atlas node names alone
-    do not answer it.
-
-    The two halves stay in sync both ways: picking a node selects the group
-    that currently owns it (and sets the brush to it), picking a group
-    scrolls the tree to its root and highlights it.
-    """
-    status = QLabel("")
-    status.setWordWrap(True)
-    status.setTextInteractionFlags(Qt.TextSelectableByMouse)
-
-    search = QLineEdit()
-    search.setObjectName("partition_search")
-    search.setPlaceholderText("Filter by name / acronym / id, any order...")
-    hide_empty = QCheckBox("Only regions with voxels in this annotation")
-    hide_empty.setObjectName("partition_hide_empty")
-    hide_empty.setChecked(True)
-
-    tree = QTreeWidget()
-    tree.setObjectName("partition_tree")
-    # A fourth column the shared widget does not fill: which brush label a
-    # node is the root of. Without it the tree and the group list below are
-    # two unrelated lists of names, and "have I already split this out" is
-    # only answerable by reading the other one.
-    tree.setHeaderLabels(["Region", "Voxels", "id", "brush"])
-    tree.setColumnWidth(0, 260)
-    items = ontology_tree_ui.populate_ontology_tree(tree, structures, node_voxels)
-    split_btn = QPushButton("Give this region its own brush label")
-    split_btn.setObjectName("partition_split")
-
-    listing = QListWidget()
-    listing.setObjectName("partition_listing")
-    merge_btn = QPushButton("Merge children back")
-    drop_btn = QPushButton("Remove this label")
-    isolate = QCheckBox("Show only the selected group")
-    isolate.toggled.connect(lambda checked: setattr(paint_layer, "show_selected_label", checked))
-    # Not a partition group, so not in the listing: a hole where tissue is
-    # MISSING has no atlas region of its own to correct -- it is filled in
-    # before registration and folded into whichever guide region borders it
-    # (see FILL_ID). Reserved brush number, so nothing has to be assigned.
-    fill_btn = QPushButton("Missing tissue: start a NEW defect" if fill_layer is not None
-                           else f"Paint missing tissue (fill, label {FILL_LABEL})")
-    fill_btn.setObjectName("partition_fill")
-
-    # The two halves drive each other, so each guards against re-entering the
-    # other's signal handler -- otherwise selecting a group scrolls the tree,
-    # which selects the group, which scrolls the tree.
-    sync = {"busy": False}
-
-    def selected_id():
-        item = tree.currentItem()
-        return None if item is None else item.data(0, Qt.UserRole)
-
-    def selected_label():
-        row = listing.currentRow()
-        return listing._labels[row] if 0 <= row < len(getattr(listing, "_labels", [])) else None
-
-    def highlight_note(ids):
-        """Light the region up in the viewer, and say what that showed."""
-        if on_highlight is None:
-            return ""
-        voxels = on_highlight(list(ids))
-        if voxels is None:
-            return ""
-        if not voxels:
-            return ("\nNOTHING HIGHLIGHTED: the registration result has no voxels of this "
-                    "region at all -- it is outside the sample, or the registration lost it.")
-        return f"\nHighlighted in the viewer: {voxels:,} voxels of it in the registration result."
-
-    def mm3_of(ids):
-        return sum(node_voxels.get(int(i), 0) for i in ids) * voxel_mm3
-
-    def small_note(mm3):
-        return (f"\nOnly ~{mm3:.2f} mm3 in the atlas, under the {min_mm3} mm3 floor: a guide "
-                f"region that small usually drags the deformation the wrong way.")
-
-    def refresh(message=""):
-        keep = selected_label()
-        sync["busy"] = True
-        try:
-            listing.clear()
-            listing._labels = []
-            for group in partition:
-                mm3 = mm3_of(group.ids)
-                kids = partition.children_of(group.label)
-                note = f"  [residual, {len(kids)} split out]" if kids else ""
-                listing.addItem(f"{group.label:>3}  {group.name}   ~{mm3:.1f} mm3{note}")
-                listing._labels.append(group.label)
-            if keep in listing._labels:
-                listing.setCurrentRow(listing._labels.index(keep))
-        finally:
-            sync["busy"] = False
-        roots = partition.root_to_label()
-        for sid, item in items.items():
-            item.setText(3, f"label {roots[sid]}" if sid in roots else "")
-        empty = partition.empty_atlas_side(structures, own_voxels)
-        tail = (f"\nResidual labels with an EMPTY atlas side (fine unless still painted): "
-                f"{empty}" if empty else "")
-        status.setText((message or "Pick a region above to highlight it, or a group below to "
-                                   "paint with it.") + tail)
-
-    def refresh_filter():
-        visible = atlas_reference.visible_tree_ids(
-            structures, node_voxels, search.text(), hide_empty.isChecked())
-        for sid, item in items.items():
-            item.setHidden(sid not in visible)
-        if search.text().strip():
-            tree.expandAll()
-
-    def on_tree_select():
-        sid = selected_id()
-        if sid is None or sync["busy"]:
-            return
-        owner = partition.owner_of(sid, structures)
-        if owner is not None:
-            # The brush follows the selection: correcting a region you just
-            # looked up starts by painting with whatever number covers it.
-            paint_layer.selected_label = owner.label
-            sync["busy"] = True
-            try:
-                if owner.label in listing._labels:
-                    listing.setCurrentRow(listing._labels.index(owner.label))
-            finally:
-                sync["busy"] = False
-        mm3 = mm3_of([sid])
-        where = (f"painted as label {owner.label} ({owner.name})" if owner is not None else
-                 "NOT covered by any brush label -- splitting it out is what makes it paintable")
-        status.setText(f"{structures[sid]['name']} [{sid}], ~{mm3:.1f} mm3 in the atlas; "
-                       f"currently {where}." + highlight_note([sid])
-                       + (small_note(mm3) if mm3 < min_mm3 else ""))
-
-    def on_row_changed(_row):
-        label = selected_label()
-        if label is None or sync["busy"]:
-            return
-        paint_layer.selected_label = label
-        # Back on the regions layer: the fill button moves the active layer
-        # to the defects, and the brush only paints into the active one.
-        viewer.layers.selection = {paint_layer}
-        group = partition.groups.get(label)
-        if group is None:
-            return
-        sync["busy"] = True
-        try:
-            first = next((int(i) for i in group.ids if int(i) in items), None)
-            if first is not None:
-                tree.setCurrentItem(items[first])
-                tree.scrollToItem(items[first])
-        finally:
-            sync["busy"] = False
-        status.setText(f"Brush is now label {group.label} = {group.name} "
-                       f"(~{mm3_of(group.ids):.1f} mm3)." + highlight_note(group.ids))
-
-    def paint_fill():
-        sync["busy"] = True
-        try:
-            listing.clearSelection()
-            listing.setCurrentRow(-1)
-        finally:
-            sync["busy"] = False
-        if fill_layer is not None:
-            planes = fill_planes(fill_layer.data)
-            used = sorted({int(v) for z in planes for v in np.unique(fill_layer.data[z]) if v})
-            defect = (max(used) + 1) if used else 1
-            if defect >= MAX_LABEL:
-                status.setText(f"Already {len(used)} defects up to {max(used)} -- no free number left.")
-                return
-            fill_layer.visible = True
-            fill_layer.selected_label = defect
-            fill_layer.mode = "paint"
-            viewer.layers.selection = {fill_layer}
-            status.setText(
-                f"Brush is now missing-tissue DEFECT {defect} on its own layer"
-                f"{' (existing: ' + ', '.join(map(str, used)) + ')' if used else ''}.\n"
-                f"Paint the hole roughly where the lost tissue was, on its FIRST and LAST plane "
-                f"and wherever its shape changes. Each defect interpolates only between its own "
-                f"planes, so separate holes never merge. To add planes to an existing defect, "
-                f"set the layer's label number back to it. Pick a brush label below to go back "
-                f"to correcting regions.")
-            return
-        paint_layer.selected_label = FILL_LABEL
-        viewer.layers.selection = {paint_layer}
-        status.setText(
-            f"Brush is now label {FILL_LABEL} = {FILL_NAME}. Paint over the hole roughly where "
-            f"the lost tissue used to be, on its first and last plane and wherever its shape "
-            f"changes. Only dark voxels get filled, so straying onto real tissue is harmless; "
-            f"the hole joins the sample side of the guide region next to it.")
-
-    def split_out():
-        sid = selected_id()
-        if sid is None:
-            refresh("Pick a region in the tree above first.")
-            return
-        try:
-            next_label = partition.next_free_label()
-        except ValueError as exc:
-            refresh(f"Cannot split that out: {exc}")
-            return
-        if next_label == FILL_LABEL:
-            refresh(f"Cannot split that out: label {FILL_LABEL} is reserved for {FILL_NAME}.")
-            return
-        if not node_voxels.get(sid):
-            refresh(f"{structures[sid]['name']} has no voxels in this atlas annotation -- "
-                    f"refusing to split it out, the pipeline aborts on a guide region it "
-                    f"cannot match on the atlas side.")
-            return
-        try:
-            group = partition.split_out(sid, structures)
-        except ValueError as exc:
-            refresh(f"Cannot split that out: {exc}")
-            return
-        on_partition_changed()
-        paint_layer.selected_label = group.label
-        refresh()                      # rebuilds listing._labels for the row below
-        if group.label in listing._labels:
-            listing.setCurrentRow(listing._labels.index(group.label))
-        came_from = (f"out of label {group.parent.label} ({group.parent.name}), which keeps "
-                     f"everything it does not cover" if group.parent is not None else
-                     "out of the background -- no group covered it before")
-        mm3 = mm3_of(group.ids)
-        refresh(f"label {group.label} = {group.name}, split {came_from}. Paint with it to "
-                f"correct it on its own." + (small_note(mm3) if mm3 < min_mm3 else ""))
-
-    def merge():
-        label = selected_label()
-        if label is None:
-            return
-        removed = partition.merge_back(label)
-        if not removed:
-            refresh(f"label {label} has nothing split out of it. To remove the label itself, "
-                    f"use Remove this label.")
-            return
-        on_partition_changed()
-        refresh(f"Merged {len(removed)} group(s) back into label {label}: "
-                + ", ".join(g.name for g in removed))
-
-    def drop_group():
-        label = selected_label()
-        if label is None:
-            return
-        group = partition.groups[label]
-        falls_to = (f"back to label {group.parent.label} ({group.parent.name})"
-                    if group.parent is not None else "to background")
-        removed = partition.drop(label)
-        on_partition_changed()
-        under = f" and the {len(removed) - 1} group(s) split out of it" if len(removed) > 1 else ""
-        refresh(f"Removed label {label} ({group.name}){under}; its voxels go {falls_to}. "
-                f"Anything you already PAINTED with {label} keeps that number and now names "
-                f"no region -- relabel it before exporting.")
-
-    search.textChanged.connect(lambda _t: refresh_filter())
-    hide_empty.toggled.connect(lambda _c: refresh_filter())
-    tree.currentItemChanged.connect(lambda _cur, _prev: on_tree_select())
-    split_btn.clicked.connect(split_out)
-    listing.currentRowChanged.connect(on_row_changed)
-    merge_btn.clicked.connect(merge)
-    drop_btn.clicked.connect(drop_group)
-    fill_btn.clicked.connect(paint_fill)
-
-    upper = QWidget()
-    upper_layout = QVBoxLayout(upper)
-    upper_layout.setContentsMargins(0, 0, 0, 0)
-    # Short lines on purpose: a QLabel does not wrap (wrapping one would drive
-    # the whole window's minimum height -- see ontology_tree_ui.scrollable),
-    # so a line longer than the dock is CLIPPED, and a clipped sentence reads
-    # as a typo rather than as a narrow panel.
-    upper_layout.addWidget(QLabel(
-        "Atlas ontology. Selecting a region\n"
-        "highlights it on the sample, where\n"
-        "the registration put it. Split one\n"
-        "out to correct it under its own\n"
-        "brush label; the group it came out\n"
-        "of keeps everything else."))
-    upper_layout.addWidget(search)
-    upper_layout.addWidget(hide_empty)
-    upper_layout.addWidget(tree, 1)      # the stretch: spare height is the tree's
-    upper_layout.addWidget(split_btn)
-
-    lower = QWidget()
-    lower_layout = QVBoxLayout(lower)
-    lower_layout.setContentsMargins(0, 0, 0, 0)
-    lower_layout.addWidget(QLabel("Brush label -> atlas region.\nSelecting one sets the brush."))
-    # The stretch, plus a status box pinned to its own height: the group list
-    # is what this half is FOR and a partition routinely runs to a dozen
-    # groups, so spare height belongs to it rather than to the blank half of
-    # a message box. (Height only -- the width stays draggable, see
-    # ontology_tree_ui.shrinkable.)
-    lower_layout.addWidget(listing, 1)
-    row = QWidget()
-    row_layout = QHBoxLayout(row)
-    row_layout.addWidget(merge_btn)
-    row_layout.addWidget(drop_btn)
-    lower_layout.addWidget(row)
-    lower_layout.addWidget(fill_btn)
-    lower_layout.addWidget(isolate)
-    status_box = ontology_tree_ui.scrollable(status, 100)
-    status_box.setMaximumHeight(100)
-    lower_layout.addWidget(status_box)
-
-    # A splitter, not two stacked widgets, for the same reason guide mode's
-    # picker has one: how much of the column the group list is worth depends
-    # on how many groups there are, which a fixed split cannot know.
-    splitter = QSplitter(Qt.Vertical)
-    splitter.addWidget(upper)
-    splitter.addWidget(lower)
-    splitter.setStretchFactor(0, 3)
-    splitter.setStretchFactor(1, 2)
-    splitter.setSizes([560, 320])
-
-    dock = QWidget()
-    QVBoxLayout(dock).addWidget(splitter)
-    for widget in (dock, tree, listing, upper, lower, splitter):
-        ontology_tree_ui.shrinkable(widget)
-    dock_widget = viewer.window.add_dock_widget(dock, area="right", name="Partition")
-    ontology_tree_ui.set_dock_width(dock_widget, _ONTOLOGY_PANEL_START_PX)
-    refresh_filter()
-    refresh()
-    return SimpleNamespace(refresh=refresh, dock=dock_widget)
-
-
 def _run_labels(args):
     """`mode: labels` -- correct a finished registration, export a guide to
     re-register with plus a dense volume to carry on from.
@@ -4223,7 +3917,7 @@ def _run_labels(args):
     if FILL_LABEL in partition.groups:
         raise ValueError(
             f"the partition uses brush label {FILL_LABEL}, which mode: labels reserves for "
-            f"{FILL_NAME}. Merge some groups back so the partition stays below {FILL_LABEL}.")
+            f"{FILL_NAME}. Renumber that label below {FILL_LABEL}.")
     if resume is not None and resume.baseline_labels_path and \
             Path(resume.baseline_labels_path).resolve() != Path(args.labels_path).resolve():
         print(f"WARNING: {resume.sidecar.name} was made against\n"
@@ -4289,17 +3983,6 @@ def _run_labels(args):
     _widen_brush_size_slider(fill_layer)
     del fill_init
 
-    # What a region PICKED IN THE TREE looks like on this sample, before
-    # anything is split out or painted. Drawn from the registration output on
-    # the registration's OWN grid, with its own scale, rather than regridded
-    # onto the raw stack like the baseline: napari places layers in world
-    # coordinates and both grids share physical origin 0 and an identity
-    # direction (the invariant regrid_nearest relies on), so a 20 um volume
-    # lands exactly on top of the 2.6 um one -- and each click then costs one
-    # array the size of the registration output (~20M voxels) instead of one
-    # the size of the raw stack (~1.4e9). An Image layer in additive red, not
-    # a Labels one, so the highlight reads as a highlight over whatever the
-    # paint layer is showing rather than as another region to confuse it with.
     fine_ids = np.unique(fine_labels)
 
     # EVERY atlas region the registration produced, not just the handful the
@@ -4330,39 +4013,8 @@ def _run_labels(args):
     # UNDER the paint layer, not on top of it: it is a reference to look at
     # beneath what you are drawing, and napari draws in list order, so a
     # layer added last would hide the painting. Everything else added here
-    # (the read-only baseline, the highlight) is meant to sit above it.
+    # (the read-only baseline, missing tissue) is meant to sit above it.
     viewer.layers.move(viewer.layers.index(atlas_regions), 1)
-
-    highlight = viewer.add_image(
-        np.zeros(fine_labels.shape, dtype=np.uint8), name="selected region (atlas pick)",
-        colormap="red", blending="additive", opacity=0.8, visible=False,
-        contrast_limits=(0, 1), scale=fine_spacing_zyx)
-
-    def highlight_region(ids):
-        """Light up the picked node(s) INCLUDING every descendant, and answer
-        with how many voxels of them the registration result holds.
-
-        Subtree, not the id itself, for the same reason atlas_ids expands:
-        the annotation's own labels sit at ontology depths 2-12, so a node
-        anywhere above them owns no voxels under its own id and would light
-        up nothing. The count is the part the atlas panel cannot say by
-        itself -- a region can be perfectly real in the atlas and simply
-        absent from this sample (a half brain, a cut-off cerebellum), and
-        that is what decides whether splitting it out is worth a brush label.
-        """
-        wanted = set()
-        for root in ids:
-            wanted |= label_partition.subtree_ids(int(root), structures)
-        # Mapped through the ids actually PRESENT (np.unique of the volume)
-        # rather than np.isin over the volume itself: the same reason
-        # Partition.collapse does it, one gather instead of a membership test
-        # per voxel against a few hundred ids.
-        mapped = np.isin(fine_ids, sorted(wanted)).astype(np.uint8)
-        mask = mapped[np.searchsorted(fine_ids, fine_labels)]
-        voxels = int(np.count_nonzero(mask))
-        highlight.data = mask
-        highlight.visible = bool(voxels)
-        return voxels
 
     def region_colour(structure_id):
         """The RGBA the atlas-regions layer draws this structure in, read off
@@ -4385,16 +4037,60 @@ def _run_labels(args):
         resting="Hover over the sample to read the atlas region the registration put there.")
 
 
-    def on_partition_changed():
+    # {brush label: [ontology id]}, edited by the same panel guide mode uses.
+    # The partition is re-derived from it after every edit; a label left with
+    # no region stays listed here but is not a partition group.
+    assignment = partition.region_ids()
+    # "exclude" labels (sample tissue the atlas does not have): nothing in the
+    # registration to collapse under them, so they are not in the partition.
+    for label in (resume.damage_labels if resume is not None
+                  else getattr(args, "damage_labels", None) or []):
+        if label in assignment:
+            print(f"WARNING: damage_labels lists label {label}, which already carries "
+                  f"{partition.groups[label].name} -- ignored.")
+        else:
+            assignment[label] = [DAMAGE_ID]
+
+    def damage_labels():
+        return sorted(lab for lab, ids in assignment.items() if DAMAGE_ID in ids)
+
+    def on_assignment_changed():
+        wanted = {lab: ids for lab, ids in assignment.items()
+                  if ids and not set(ids) & set(PSEUDO_REGION_NAMES)}
+        if {lab: list(ids) for lab, ids in wanted.items()} == partition.region_ids():
+            return                      # only an "exclude" label changed
+        partition.groups = label_partition.Partition.from_region_ids(wanted, structures).groups
         new_baseline = baseline_for(partition)
         paint_layer.data = recollapse_keeping_edits(
             paint_layer.data, state["baseline"], new_baseline)
         state["baseline"] = new_baseline
         reference.data = new_baseline
 
-    panel = _add_partition_panel(viewer, paint_layer, partition, structures, atlas.node_voxels,
-                                 own_voxels, voxel_mm3, args.min_region_mm3, on_partition_changed,
-                                 on_highlight=highlight_region, fill_layer=fill_layer)
+    def region_note(ids):
+        """What the panel says about the picked region(s)."""
+        mm3 = sum(atlas.node_voxels.get(int(i), 0) for i in ids) * voxel_mm3
+        note = ""
+        if len(ids) == 1:
+            owner = partition.owner_of(ids[0], structures)
+            note += (f"\nCurrently under label {owner.label}." if owner is not None
+                     else "\nNot under any label yet.")
+        if mm3 < args.min_region_mm3:
+            note += (f"\nOnly ~{mm3:.2f} mm3 in the atlas (floor {args.min_region_mm3}): a guide "
+                     f"region that small usually drags the deformation the wrong way.")
+        return note
+
+    # max_label stops short of FILL_LABEL, which this mode reserves.
+    panel = _add_ontology_picker(
+        viewer, atlas, paint_layer, assignment, max_label=FILL_LABEL - 1,
+        pseudo_regions=(DAMAGE_ID,), one_label_per_region=True,
+        # Short lines: a QLabel wider than the dock is clipped.
+        intro=("Atlas ontology. Select a region, set\na brush label and Assign: the region\n"
+               "takes that label wherever the\nregistration put it."),
+        on_changed=on_assignment_changed, region_note=region_note)
+    _add_fill_button(viewer, fill_layer, panel)
+    isolate = QCheckBox("Show only the selected label")
+    isolate.toggled.connect(lambda checked: setattr(paint_layer, "show_selected_label", checked))
+    panel.lower_layout.addWidget(isolate)
 
     def _at(layer, position):
         """The value of `layer` under a world position, or None off the grid.
@@ -4416,6 +4112,8 @@ def _run_labels(args):
             return group.name
         if value == FILL_LABEL:
             return FILL_NAME
+        if DAMAGE_ID in assignment.get(value, ()):
+            return DAMAGE_NAME
         return "background" if not value else f"unassigned label {value}"
 
     def on_mouse_move(_viewer, event):
@@ -4474,7 +4172,9 @@ def _run_labels(args):
         keyframes = {z: paint[z] for z in range(paint.shape[0])
                      if not np.array_equal(paint[z], base[z])}
         return _run_mask_check(keyframes,
-                               sample_arr.shape[0], True, partition.region_names(structures),
+                               sample_arr.shape[0], True,
+                               {**partition.region_names(structures),
+                                **{lab: [DAMAGE_NAME] for lab in damage_labels()}},
                                f"{_sample_name(args.image_path)}  [mode labels, "
                                f"{len(keyframes)} edited planes = whole-plane keyframes]")
 
@@ -4522,7 +4222,9 @@ def _run_labels(args):
         fill_labels = [FILL_LABEL] if FILL_LABEL in painted else []
         # For the printout and warnings only (see guide mode's display_labels):
         # the fill label has no ontology id and must not reach region_ids.
-        display_names = {**region_names, **{lab: [FILL_NAME] for lab in fill_labels}}
+        damage_out = [lab for lab in damage_labels() if lab in painted]
+        display_names = {**region_names, **{lab: [FILL_NAME] for lab in fill_labels},
+                         **{lab: [DAMAGE_NAME] for lab in damage_out}}
         for volume, path in ((result.guide, args.output_path), (result.atlas, dense_output_path)):
             out = sitk.GetImageFromArray(volume)
             out.CopyInformation(raw_sitk)   # the raw stack's own (1,1,1) -- see the module docstring
@@ -4539,7 +4241,7 @@ def _run_labels(args):
             {lab: names for lab, names in region_names.items() if lab in painted},
             sample_arr.shape[0], spacing_xyz=raw_sitk.GetSpacing(),
             region_ids={lab: ids for lab, ids in region_ids.items() if lab in painted},
-            atlas_info=atlas_info, fill_labels=fill_labels)
+            atlas_info=atlas_info, fill_labels=fill_labels, damage_labels=damage_out)
         keyframes_path = write_labels_sidecar(
             dense_output_path, args.output_path, args.labels_path, result, partition,
             structures, sample_arr.shape[0],
@@ -4548,7 +4250,7 @@ def _run_labels(args):
                    "labels_shape_zyx": list(fine_labels.shape),
                    "labels_voxel_size_um_xyz": list(fine_voxel_um)},
             fill_defects=fill_result.slices_by_defect if fill_result is not None else None,
-            fill_keyframes_path=fill_keyframes_path)
+            fill_keyframes_path=fill_keyframes_path, damage_labels=damage_labels())
 
         reposition_paths = _export_reposition(reposition_state, args.output_path)
         lines = [f"Wrote {args.output_path}          (sparse guide -- re-register with this)",
@@ -4590,11 +4292,10 @@ def _run_labels(args):
                   guide_regions_yaml_snippet(
                       {lab: ids for lab, ids in region_ids.items() if lab in painted},
                       region_names, args.output_path, voxel_size_um=raw_voxel_um,
-                      atlas_exclude_ids=exclude, fill_labels=fill_labels,
+                      atlas_exclude_ids=exclude, fill_labels=fill_labels, damage_labels=damage_out,
                       voxel_size_note="# the raw stack's own (x,y,z) um, same grid as mode: guide")]
 
         print("\n".join(lines))
-        panel.refresh()
 
     _export_body = export
 
@@ -4618,10 +4319,6 @@ def _run_labels(args):
 
     tools_dock = _add_tools_panel(viewer, [
         ("Export", _export_controls(export, "Export Guide + Atlas", on_check=check)),
-        ("Relabel", _relabel_controls(
-            viewer, paint_layer, on_change=lambda src, dst: print(
-                f"Bulk relabel {src} -> {dst} touched every plane it appears on -- each of "
-                f"those is now a keyframe.\n" + describe()))),
         ("Erase", _erase_controls(viewer, paint_layer)),
         ("Edited planes", _edited_planes_controls(
             viewer, paint_layer,
@@ -4883,34 +4580,6 @@ def selftest_single_label_matches_old_behaviour(interp):
                                            interpolate=interp)
     assert guide_export_warnings(result, {}) == [], guide_export_warnings(result, {})
     print(f"   ok ({int(old.sum())} voxels, identical)")
-
-
-def selftest_relabel_volume(interp):
-    print("9. relabel: renumber one label, merge two, reject out-of-range")
-    canvas = _canvas()
-    _box(canvas, [1, 4], 1, 5, 12, 5, 12)
-    _box(canvas, [1, 4], 2, 20, 27, 20, 27)
-    before_1 = int((canvas == 1).sum())
-    before_2 = int((canvas == 2).sum())
-
-    moved = canvas.copy()
-    n = relabel_volume(moved, 1, 3)
-    assert n == before_1, (n, before_1)
-    assert (moved == 1).sum() == 0 and (moved == 3).sum() == before_1
-    assert (moved == 2).sum() == before_2, "an unrelated label was touched"
-
-    merged = canvas.copy()
-    relabel_volume(merged, 1, 2)
-    assert (merged == 2).sum() == before_1 + before_2, "merge onto an existing label lost voxels"
-
-    assert relabel_volume(canvas.copy(), 99, 5) == 0, "a label nobody painted should be a no-op"
-    try:
-        relabel_volume(canvas.copy(), 1, MAX_LABEL + 1)
-    except ValueError:
-        pass
-    else:
-        raise AssertionError("out-of-range to_label was accepted (the export is uint8)")
-    print(f"   ok ({before_1} voxels moved, merge and no-op behave)")
 
 
 def selftest_sidecars(interp, tmp_dir):
@@ -5501,7 +5170,6 @@ def run_selftests():
     with tempfile.TemporaryDirectory() as tmp:
         selftest_sidecars(interp, Path(tmp))
         selftest_resume_restores_only_hand_drawn_planes(interp, Path(tmp))
-    selftest_relabel_volume(interp)
     selftest_config_normalizers()
     selftest_interpolator_matches_registration_ants()
     selftest_seed_assignment()

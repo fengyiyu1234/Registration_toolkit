@@ -214,7 +214,7 @@ def test_guide_mode_window(tmp, inputs):
     # Ontology" dock -- the panel this covers is the one that gets used, and
     # atlas=None quietly skips it.
     pm._run_guide(SimpleNamespace(
-        image_path=str(inputs.raw), output_path=str(out), existing_mask_path=None, damage_labels=[],
+        image_path=str(inputs.raw), output_path=str(out), existing_mask_path=None, damage_labels=[], fill_labels=[],
         region_labels={1: ["Isocortex"]}, region_ids={}, voxel_size_um=None,
         atlas=atlas_reference.atlas_reference_config({
             "atlas_annotation_path": str(inputs.annotation),
@@ -228,9 +228,9 @@ def test_guide_mode_window(tmp, inputs):
         # by an exact list so adding a panel layer is not a test edit.
         names = [l.name for l in viewer.layers]
         assert names[:2] == ["sample", "guide outline (paint here)"], names
-        assert set(names[2:]) == {pm._REPOSITION_FRAGMENTS_LAYER,
+        assert set(names[2:]) == {pm.FILL_LAYER_NAME, pm._REPOSITION_FRAGMENTS_LAYER,
                                   pm._REPOSITION_GHOST_LAYER}, names
-        assert not any(viewer.layers[n].visible for n in names[2:]), \
+        assert not any(viewer.layers[n].visible for n in names[2:] if n != pm.FILL_LAYER_NAME), \
             "reposition layers must start hidden -- most samples never cracked"
         assert viewer.layers.selection == {viewer.layers["guide outline (paint here)"]}, \
             "the region brush stays selected, not the fragments layer added after it"
@@ -271,6 +271,47 @@ def test_guide_mode_window(tmp, inputs):
         assert out.exists(), "Export Outline wrote no volume"
         sidecar = json.loads((tmp / "guide.regions.json").read_text())
         assert sidecar["annotated_slices"] == {"1": [2, 6]}, sidecar["annotated_slices"]
+        assert sidecar["fill_labels"] == [], sidecar
+
+        # Missing tissue: the button, its own layer, out as FILL_LABEL. Defect 1
+        # spans a region keyframe (2, 6 lie in 1..7) and covers region paint;
+        # defect 2 sits elsewhere.
+        _widget(viewer, "Ontology").findChild(pm.QPushButton, "partition_fill").click()
+        fill = viewer.layers[pm.FILL_LAYER_NAME]
+        assert viewer.layers.selection == {fill} and fill.selected_label == 1
+        for z in (1, 7):
+            fill.data[z, 70:90, 70:90] = 1
+        for z in (3, 5):
+            fill.data[z, 150:170, 10:30] = 2
+        drawn, holes = paint.data.copy(), fill.data.copy()
+        _button(tools, "Export Outline").click()
+        sidecar = json.loads((tmp / "guide.regions.json").read_text())
+        assert sidecar["fill_labels"] == [pm.FILL_LABEL], sidecar
+        assert sidecar["annotated_slices"] == {"1": [2, 6], "255": [1, 3, 5, 7]}, sidecar
+        import SimpleITK as sitk
+        volume = sitk.GetArrayFromImage(sitk.ReadImage(str(out)))
+        assert (volume[4, 72:88, 72:88] == pm.FILL_LABEL).all() and volume[2, 80, 80] == pm.FILL_LABEL
+    finally:
+        viewer.close()
+
+    # Reopened: regions AND defects exactly as drawn, nothing lost under the hole.
+    pm._run_guide(SimpleNamespace(
+        image_path=str(inputs.raw), output_path=str(out), existing_mask_path=str(out),
+        damage_labels=[], fill_labels=[], region_labels={}, region_ids={}, voxel_size_um=None,
+        atlas=atlas_reference.atlas_reference_config({
+            "atlas_annotation_path": str(inputs.annotation),
+            "ontology_path": str(inputs.ontology),
+            "atlas_resolution_um": 25})))
+    viewer = napari.current_viewer()
+    try:
+        assert np.array_equal(viewer.layers["guide outline (paint here)"].data, drawn)
+        fill = viewer.layers[pm.FILL_LAYER_NAME]
+        assert np.array_equal(fill.data, holes)
+        # Every defect erased: a re-export forgets them.
+        fill.data[:] = 0
+        _button(_widget(viewer, "Export & tools"), "Export Outline").click()
+        assert json.loads((tmp / "guide.regions.json").read_text())["fill_labels"] == []
+        assert not (tmp / "guide_fill_keyframes.npz").exists()
     finally:
         viewer.close()
     print("   OK")
@@ -320,69 +361,91 @@ def test_labels_mode_window(tmp, inputs):
         assert any(text.startswith("dense out:") and tip.endswith("corrected_guide_atlas.nii.gz")
                    for text, tip in banner), banner
 
-        panel = _widget(viewer, "Partition")
-        listing = panel.findChildren(pm.QListWidget)[0]
-        assert listing.count() == 2, "the seed partition has two groups"
+        # The SAME label panel guide mode has: assign / remove, not split / merge.
+        panel = _widget(viewer, "Ontology")
+        assigned = panel.findChild(pm.QTreeWidget, "assignment_tree")
+        tree = panel.findChild(pm.QTreeWidget, "ontology_tree")
+        spin = panel.findChild(pm.QSpinBox, "ontology_brush_label")
 
-        tree = panel.findChild(pm.QTreeWidget, "partition_tree")
-        listing.setCurrentRow(0)
-        assert paint.selected_label == 1, "selecting a group must set the brush to its label"
-        assert tree.currentItem().data(0, pm.Qt.UserRole) == 688, \
-            "selecting a group must take the tree to the region it stands for"
-
-        def rows():
-            return [listing.item(i).text() for i in range(listing.count())]
-
-        def label_of(name):
-            return [int(r.split()[0]) for r in rows() if name in r][0]
+        def labels():
+            """{brush label: [region ids]} as the assignment tree shows it."""
+            out = {}
+            for i in range(assigned.topLevelItemCount()):
+                head = assigned.topLevelItem(i)
+                out[head.data(0, pm.Qt.UserRole)] = [
+                    head.child(k).data(1, pm.Qt.UserRole) for k in range(head.childCount())]
+            return out
 
         def pick(structure_id):
             tree.setCurrentItem(_tree_item(tree, structure_id))
 
-        # Picking a region: three levels below the seed partition's Cerebral
-        # cortex, i.e. where expanding could only get in three rounds. It
-        # highlights on the sample and says which label owns it today,
-        # WITHOUT touching the partition.
-        highlight = viewer.layers["selected region (atlas pick)"]
+        def assign(structure_id, label):
+            pick(structure_id)
+            spin.setValue(label)
+            panel.findChild(pm.QPushButton, "ontology_assign").click()
+
+        def remove(label, structure_id=None):
+            """Remove one region row, or the whole label row, in the lower tree."""
+            head = next(assigned.topLevelItem(i) for i in range(assigned.topLevelItemCount())
+                        if assigned.topLevelItem(i).data(0, pm.Qt.UserRole) == label)
+            row = head if structure_id is None else next(
+                head.child(k) for k in range(head.childCount())
+                if head.child(k).data(1, pm.Qt.UserRole) == structure_id)
+            assigned.clearSelection()
+            row.setSelected(True)
+            panel.findChild(pm.QPushButton, "assignment_remove").click()
+
+        assert labels() == {1: [688], 2: [1129]}, labels()
+        assert spin.maximum() == pm.FILL_LABEL - 1, "the missing-tissue label is reserved"
+
+        # Picking changes nothing.
         pick(315)                                        # Isocortex
-        assert highlight.visible and int(highlight.data.sum()) > 0, \
-            "picking a region must light it up where the registration put it"
-        assert highlight.data.shape == LABELS_SHAPE, \
-            "the highlight belongs on the registration's own grid, not the raw stack's"
-        assert listing.count() == 2, "picking a region must not change the partition"
-        assert paint.selected_label == 1, "...but it does set the brush to the label that owns it"
+        assert labels() == {1: [688], 2: [1129]}, "picking must not change the labels"
 
-        # Splitting it out is the one click that does: its own label, the
-        # parent kept as the residual, the paint layer recollapsed under it.
-        _button(panel, "own brush label").click()
-        assert any("Isocortex" in r for r in rows()), rows()
-        assert any("residual" in r for r in rows()), "the parent must stay as the residual"
-        iso_label = label_of("Isocortex")
-        assert (paint.data == iso_label).any(), "the split must recollapse the paint layer"
+        # Assign: any free number, several regions per label, and the
+        # registration recollapses under it.
+        before = paint.data.copy()
+        assign(315, 7)
+        assign(1080, 7)
+        assert labels()[7] == [315, 1080] and paint.selected_label == 7, labels()
+        assert (paint.data == 7).any(), "assigning must recollapse the paint layer"
+        assign(1129, 7)
+        assert labels()[7] == [315, 1080], "a region on label 2 must not land on a second label"
 
-        # A second, deeper pick under the same parent -- then Merge drops the
-        # whole subtree that came out of label 1, not one level of it.
-        pick(1080)                                       # Hippocampal region
-        _button(panel, "own brush label").click()
-        assert listing.count() == 4, rows()
-        listing.setCurrentRow(0)
-        _button(panel, "Merge").click()
-        assert listing.count() == 2, "Merge must drop everything split out of the label"
-        assert not (paint.data == iso_label).any(), "merging must recollapse the paint layer too"
+        # A hand-painted voxel survives whatever happens to the labels.
+        z, y, x = np.argwhere(paint.data == 0)[0] if (paint.data == 0).any() else (0, 0, 0)
+        was = int(paint.data[z, y, x])
+        paint.data[z, y, x] = 2 if was != 2 else 1
+        kept = int(paint.data[z, y, x])
 
-        # Remove: split_out's own undo, for a group with nothing under it.
-        pick(315)
-        _button(panel, "own brush label").click()
-        dropped = label_of("Isocortex")
-        listing.setCurrentRow([i for i, r in enumerate(rows()) if "Isocortex" in r][0])
-        _button(panel, "Remove this label").click()
-        assert listing.count() == 2, rows()
-        assert not (paint.data == dropped).any(), \
-            "removing a label must give its voxels back to the group above it"
+        # Remove one region, then the rest, then the empty label itself.
+        remove(7, 1080)
+        assert labels()[7] == [315], labels()
+        remove(7)
+        assert labels()[7] == [], "an emptied label stays listed, as in guide mode"
+        assert paint.data[z, y, x] == kept, "hand edits must survive"
+        paint.data[z, y, x] = was
+        assert np.array_equal(paint.data, before), "the voxels go back to the label above"
+        remove(7)
+        assert labels() == {1: [688], 2: [1129]}, labels()
 
-        pick(315)
-        _button(panel, "own brush label").click()
-        iso_label = label_of("Isocortex")
+        # The fill button moves to its own layer; a label row moves back.
+        panel.findChild(pm.QPushButton, "partition_fill").click()
+        assert viewer.layers.selection == {viewer.layers[pm.FILL_LAYER_NAME]}
+        assigned.topLevelItem(0).setSelected(True)
+        assert viewer.layers.selection == {paint} and paint.selected_label == 1
+
+        iso_label = 3
+        assign(315, iso_label)
+
+        # "exclude" (tissue the atlas does not have), as in guide mode: a label
+        # of its own, and nothing is recollapsed for it.
+        before = paint.data
+        assign(pm.DAMAGE_ID, 1)
+        assert pm.DAMAGE_ID not in labels()[1], "a region label cannot also be exclude"
+        assign(pm.DAMAGE_ID, 9)
+        assert labels()[9] == [pm.DAMAGE_ID] and paint.selected_label == 9
+        assert paint.data is before
 
         # The whole annotation, not just the partition's handful of groups,
         # and in atlas_view's OWN colour indices so the two tools agree.
@@ -423,7 +486,7 @@ def test_labels_mode_window(tmp, inputs):
         # The id rides along so it can be pasted straight back into the
         # search box below -- which is the other half of this:
         assert "[315]" in text, text
-        search = panel.findChild(pm.QLineEdit, "partition_search")
+        search = panel.findChild(pm.QLineEdit, "ontology_search")
         search.setText("315")
         assert not _tree_item(tree, 315).isHidden(), "searching an id must find its region"
         assert _tree_item(tree, 1080).isHidden(), "...and hide the ones it does not match"
@@ -440,6 +503,7 @@ def test_labels_mode_window(tmp, inputs):
             plane = paint.data[z]
             ys, xs = np.nonzero(plane != 0)
             plane[ys[:len(ys) // 8], xs[:len(ys) // 8]] = iso_label
+            plane[150:190, 150:190] = 9
         paint.refresh()
 
         # A voxel that was actually corrected says so in the bar, on top of
@@ -477,6 +541,11 @@ def test_labels_mode_window(tmp, inputs):
 
         meta = json.loads((tmp / "corrected_guide_atlas.keyframes.json").read_text())
         assert meta["hand_drawn_slices"] == [2, 6], meta["hand_drawn_slices"]
+        assert meta["damage_labels"] == [9] and "9" not in meta["region_ids"], meta
+        regions_meta = json.loads((tmp / "corrected_guide.regions.json").read_text())
+        assert regions_meta["damage_labels"] == [9], regions_meta
+        assert "9" not in regions_meta["region_ids"], regions_meta
+        assert (guide[4, 155:185, 155:185] == 9).all(), "exclude interpolates between keyframes"
         assert meta["baseline_labels_path"].endswith("sample_labels_in_sample.nii.gz")
         assert meta["grids"]["raw_shape_zyx"] == list(RAW_SHAPE)
         assert meta["grids"]["labels_shape_zyx"] == list(LABELS_SHAPE)
@@ -507,9 +576,13 @@ def test_labels_mode_resume(tmp, inputs):
     viewer = napari.current_viewer()
     try:
         paint = viewer.layers["regions (paint here)"]
-        listing = _widget(viewer, "Partition").findChildren(pm.QListWidget)[0]
-        # The expanded partition came back from the sidecar, not the seed file.
-        assert listing.count() > 2, "a resume must restore the partition it was saved with"
+        rows = _widget(viewer, "Ontology").findChild(pm.QTreeWidget, "assignment_tree")
+        # The edited labels came back from the sidecar, not the seed file.
+        listed = {rows.topLevelItem(i).data(0, pm.Qt.UserRole): rows.topLevelItem(i)
+                  for i in range(rows.topLevelItemCount())}
+        assert listed[9].child(0).data(1, pm.Qt.UserRole) == pm.DAMAGE_ID, \
+            "the exclude label must survive a resume"
+        assert rows.topLevelItemCount() > 2, "a resume must restore the partition it was saved with"
 
         # Exactly the hand-drawn planes differ from the baseline again -- the
         # interpolated ones in between were re-derived, not trusted.
@@ -556,7 +629,8 @@ def test_labels_mode_resume_from(tmp, inputs):
         baseline = viewer.layers["registration as-is (read-only)"].data
         assert sorted(pm.plane_keyframes(paint.data, baseline)) == [2, 6], \
             "resume_from must restore round 1's keyframes"
-        assert _widget(viewer, "Partition").findChildren(pm.QListWidget)[0].count() > 2, \
+        assert _widget(viewer, "Ontology").findChild(
+            pm.QTreeWidget, "assignment_tree").topLevelItemCount() > 2, \
             "resume_from must restore round 1's partition too"
         # ...and the fragments, which are the case a new output name used to
         # lose: round 1's plan sits next to round 1's GUIDE stem, and nothing
@@ -1072,7 +1146,8 @@ def test_panels_are_resizable(tmp, inputs):
     # tree included -- it is the deepest widget here and the easiest to pin.
     pm._run_guide(SimpleNamespace(
         image_path=str(inputs.raw), output_path=str(tmp / "widths_guide.nii.gz"),
-        existing_mask_path=None, damage_labels=[], region_labels={}, region_ids={}, voxel_size_um=None,
+        existing_mask_path=None, damage_labels=[], fill_labels=[],
+        region_labels={}, region_ids={}, voxel_size_um=None,
         atlas=atlas_reference.atlas_reference_config({
             "atlas_annotation_path": str(inputs.annotation),
             "ontology_path": str(inputs.ontology),
@@ -1099,7 +1174,7 @@ def test_panels_are_resizable(tmp, inputs):
     viewer = napari.current_viewer()
     try:
         docks = viewer.window._dock_widgets
-        assert "Partition" in docks, sorted(docks)
+        assert any("Ontology" in k for k in docks), sorted(docks)
         for name in docks:
             _assert_resizable(docks[name].widget(), f"paint_mask labels mode's {name!r} panel")
     finally:
@@ -1124,7 +1199,7 @@ def test_panels_are_resizable(tmp, inputs):
 def _open_guide(pm, tmp, inputs, atlas_reference, name, **overrides):
     """Guide mode with an atlas, opened on the synthetic inputs."""
     args = dict(
-        image_path=str(inputs.raw), output_path=str(tmp / name), existing_mask_path=None, damage_labels=[],
+        image_path=str(inputs.raw), output_path=str(tmp / name), existing_mask_path=None, damage_labels=[], fill_labels=[],
         region_labels={}, region_ids={}, voxel_size_um=None,
         atlas=atlas_reference.atlas_reference_config({
             "atlas_annotation_path": str(inputs.annotation),

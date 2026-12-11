@@ -154,9 +154,8 @@ terminal (Anaconda Prompt or PowerShell); it is a native GUI, no X11 involved.
     never moves: it stays the registration's own output, the true baseline
     every session re-derives the untouched planes from. The
     partition is refined one region at a time, from an ontology tree: pick any
-    node at any depth and it lights up on the sample where the registration
-    put it, then give it its own brush label — `Field CA1` in one click,
-    without changing how coarsely the cerebellum is
+    node at any depth and assign it to a brush label (the same Assign / Remove panel
+    as `guide` mode) — `Field CA1` in one go, without changing how coarsely the cerebellum is
     described — and the atlas-side subtraction that nesting requires
     (`atlas_exclude_ids`) is derived rather than maintained by hand. Alongside
     the brush labels there is a read-only layer holding *every* region the
